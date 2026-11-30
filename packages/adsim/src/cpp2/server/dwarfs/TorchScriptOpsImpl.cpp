@@ -30,6 +30,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 
 namespace facebook::cea::chips::adsim::torchscript_ops {
 
@@ -57,7 +58,8 @@ struct Ops {
   int64_t nix = 0;
 };
 
-Ops buildOps(const Inputs& inputs) {
+Ops buildOps(const Inputs& inputs, uint64_t interleave) {
+  std::vector<std::pair<int64_t, std::string>> calls; // (ix slot, statement)
   Ops ops;
   std::ostringstream sig;
   std::ostringstream body;
@@ -200,10 +202,24 @@ Ops buildOps(const Inputs& inputs) {
         break;
     }
     ops.ws.push_back(out);
-    body << "    for r in range(" << s.reps << "):\n"
-         << "        b = ix[" << ops.nix << " + r]\n"
-         << "        " << stmt << "\n";
+    if (0 == interleave) {
+      body << "    for r in range(" << s.reps << "):\n"
+           << "        b = ix[" << ops.nix << " + r]\n"
+           << "        " << stmt << "\n";
+    }
+    for (int r = 0; 0 != interleave && s.reps > r; ++r) {
+      calls.emplace_back(ops.nix + r, stmt);
+    }
     ops.nix += s.reps;
+  }
+  // One straight-line sequence, inside a loop that runs once so multi-line
+  // statements keep their indentation.
+  if (!calls.empty()) {
+    std::shuffle(calls.begin(), calls.end(), std::mt19937_64(interleave));
+    body << "    for _ in range(1):\n";
+    for (const auto& [slot, stmt] : calls) {
+      body << "        b = ix[" << slot << "]\n        " << stmt << "\n";
+    }
   }
   sig << ") -> int:\n";
   ops.source =
@@ -656,7 +672,8 @@ class ProgramImpl : public Program,
       const std::vector<OpSpec>& specs,
       int nbuffers,
       const GraphSpec& graph,
-      const ChaseSpec& chase)
+      const ChaseSpec& chase,
+      uint64_t interleave)
       : graph_(graph), chase_(chase) {
     if (specs.empty() && 0 >= graph.nops && 0 >= chase.len) {
       throw std::invalid_argument(
@@ -670,7 +687,7 @@ class ProgramImpl : public Program,
           inputs_.back()->nbuffers();
     }
     if (!inputs_.empty()) {
-      source_ = buildOps(inputs_).source;
+      source_ = buildOps(inputs_, interleave).source;
     }
     if (0 < graph.nops) {
       if (1 > graph.nruns) {
@@ -769,7 +786,7 @@ class FrameImpl : public Frame {
       : program_(std::move(program)), rng_(seed) {
     c10::InferenceMode guard;
     if (!program_->inputs_.empty()) {
-      Ops ops = buildOps(program_->inputs_);
+      Ops ops = buildOps(program_->inputs_, /*interleave=*/0);
       args_ = std::move(ops.args);
       ws_ = ops.ws;
       ix_ = c10::List<int64_t>(std::vector<int64_t>(ops.nix, 0));
@@ -876,10 +893,12 @@ std::shared_ptr<Program> compileProgram(
     const std::vector<OpSpec>& specs,
     int nbuffers,
     const GraphSpec& graph,
-    const ChaseSpec& chase) {
+    const ChaseSpec& chase,
+    uint64_t interleave) {
   configureTorchOnce();
   c10::InferenceMode guard;
-  auto program = std::make_shared<ProgramImpl>(specs, nbuffers, graph, chase);
+  auto program =
+      std::make_shared<ProgramImpl>(specs, nbuffers, graph, chase, interleave);
   auto frame = program->newFrame(/*seed=*/0);
   for (size_t i = 0; 4 * std::max<size_t>(1, graph.dtypes.size()) > i; ++i) {
     frame->fire();
