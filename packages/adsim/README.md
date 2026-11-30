@@ -14,7 +14,13 @@ On x86_64, the install builds PyTorch's C++ libraries from source as static libr
 ## Run Adsim
 ### Job - `adsim_inference_a`
 
-The `adsim_inference_a` job simulates the inference workload for Model A. Its server pipeline runs the `TensorDeser`, `TorchScriptOps`, `DenseFP32`, `Rebatch`, `GpuSpinWait`, decoding `Decompress`, and `BatchFakeIO` kernels. `BatchFakeIO` stands in for the GPU: requests that arrive within 22 ms form a batch, and each batch takes a time that grows with its size, so latency rises with load. The `TorchScriptOps` kernels run ATen operators through libtorch, so the server is `adsim_server_torch` (`--server-binary adsim_server_torch`), which the install builds next to `adsim_server`. To configure the client-server benchmark, follow these steps:
+The `adsim_inference_a` job simulates the inference workload for Model A. Like a GPU inference server that batches requests, its server batches requests before their model work:
+- Each request arrives through `TensorDeser` and decoding `Decompress`, then waits in `BatchQueue`, which closes a batch at every multiple of 21.56 ms, so a request waits up to 21.56 ms at any load.
+- When the batch closes, one of the queue's threads deserializes the whole batch (`TensorDeser`) before its requests continue.
+- Each request then runs the CPU part of the model: `TorchScriptOps` (including the dense layers, as `linear` ops on MKL) and `Embedding`. Meanwhile, the queue's threads run the batch's GPU-side work: `Rebatch`, a `TorchScriptOps` program that launches the GPU branch, and `GpuSpinWait`, which spins as a server's threads do while they wait for the GPU.
+- `BatchMerge` waits for every request in the batch and for the GPU-side work, merges the batch's results (`TorchScriptOps` and `GpuSpinWait`), serializes the response (`Serialize`), and then waits before it releases the batch's requests together.
+
+Each request draws its number of examples from `examples_model_a.dist`, a histogram of examples per request. The batch-level work and the final wait grow with the batch's total examples, so latency rises with load. The `TorchScriptOps` kernels run ATen operators through libtorch, so the server is `adsim_server_torch` (`--server-binary adsim_server_torch`), which the install builds next to `adsim_server`. To configure the client-server benchmark, follow these steps:
 1. Start the server
 ~~~bash
 # Setup the server
