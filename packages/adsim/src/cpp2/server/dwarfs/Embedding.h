@@ -39,6 +39,9 @@ enum class WeightsPrecision { INT4 = 4, INT8 = 8, FP16 = 16, FP32 = 32 };
 enum class OutputDtype { FP16 = 16, FP32 = 32 };
 // Pooling aggregation mode for embedding bags
 enum class PoolingMode { SUM, MEAN, NONE };
+// Length of each pre-generated bag: exactly bag_size, or drawn from a Poisson
+// distribution with mean bag_size
+enum class BagSizeDist { FIXED, POISSON };
 
 // Configuration for a single embedding table
 struct EmbeddingTableSpec {
@@ -132,7 +135,8 @@ class Embedding : public Kernel {
       PoolingMode pooling_mode = PoolingMode::SUM,
       int pregenerated_req_num = 10000,
       bool all_tables = false,
-      bool int32_indices = false);
+      bool int32_indices = false,
+      BagSizeDist bag_size_dist = BagSizeDist::FIXED);
 
   std::string init(
       std::shared_ptr<AdSimHandleObjs> h_objs,
@@ -146,6 +150,7 @@ class Embedding : public Kernel {
   // "all_tables": each fire looks up every table once, in order, instead of
   // "requests_per_fire" tables drawn by access weight. "index_dtype": "int64"
   // (default) or "int32" indices. "output_dtype": "fp32" (default) or "fp16".
+  // "bag_size_dist": "fixed" (default) or "poisson" bag lengths.
   static std::shared_ptr<Kernel> config(const folly::dynamic& config_d);
 
   // Index of the pre-generated request the next fire starts at.
@@ -155,6 +160,9 @@ class Embedding : public Kernel {
   // Table that pre-generated request i looks up.
   int request_table(size_t i) const {
     return pregenerated_requests_.at(i).table_idx;
+  }
+  const EmbeddingRequest& request(size_t i) const {
+    return pregenerated_requests_.at(i).request;
   }
 
  private:
@@ -170,6 +178,7 @@ class Embedding : public Kernel {
   // Every fire looks up each table once, as one TBE forward does.
   bool all_tables_;
   bool int32_indices_;
+  BagSizeDist bag_size_dist_;
   // Next pre-generated request, so successive fires touch different rows.
   std::atomic<size_t> cursor_{0};
 
