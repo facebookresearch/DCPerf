@@ -178,6 +178,8 @@ post_build() {
   cp "${BENCHPRESS_ROOT}/packages/ai_wdl/rebatch/model_a.dist" "${BENCHMARKS_DIR}/rebatch_model_a.dist"
   cp "${BENCHPRESS_ROOT}/packages/ai_wdl/rebatch/model_b.dist" "${BENCHMARKS_DIR}/rebatch_model_b.dist"
 
+  cp "${BENCHPRESS_ROOT}/packages/adsim/examples_model_a.dist" "${BENCHMARKS_DIR}/examples_model_a.dist"
+
   # Install patchelf and set runtime library paths for executables
   install_packages patchelf
   patchelf --set-rpath "${BENCHMARKS_DIR}/lib" ${BENCHMARKS_DIR}/adsim_server
