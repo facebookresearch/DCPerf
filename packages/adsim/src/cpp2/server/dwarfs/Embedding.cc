@@ -345,7 +345,8 @@ Embedding::Embedding(
     PoolingMode pooling_mode,
     int pregenerated_req_num,
     bool all_tables,
-    bool int32_indices)
+    bool int32_indices,
+    BagSizeDist bag_size_dist)
     : table_specs_(std::move(table_specs)),
       requests_per_fire_(
           all_tables ? static_cast<int>(table_specs_.size())
@@ -356,6 +357,7 @@ Embedding::Embedding(
       pregenerated_req_num_(pregenerated_req_num),
       all_tables_(all_tables),
       int32_indices_(int32_indices),
+      bag_size_dist_(bag_size_dist),
       generator_(42) {
   if (all_tables_) {
     // Whole rounds over the tables, so every fire starts at table 0
@@ -464,11 +466,14 @@ void Embedding::pregenerate_pools() {
     // Pre-compute offsets for this table
     std::vector<int32_t> offsets(spec.batch_size + 1);
     offsets[0] = 0;
+    const bool vary =
+        BagSizeDist::POISSON == bag_size_dist_ && spec.bag_size > 0;
+    std::poisson_distribution<int> bag_len(vary ? spec.bag_size : 1);
     for (int b = 0; b < spec.batch_size; ++b) {
-      offsets[b + 1] = offsets[b] + spec.bag_size;
+      offsets[b + 1] = offsets[b] + (vary ? bag_len(gen) : spec.bag_size);
     }
 
-    const int total_indices = spec.batch_size * spec.bag_size;
+    const int total_indices = offsets[spec.batch_size];
     std::vector<int64_t> indices(total_indices);
     std::vector<float> weights;
 
@@ -522,6 +527,8 @@ std::string Embedding::init(
               << "rows=" << spec.num_embeddings
               << ", dim=" << spec.embedding_dim
               << ", bag_size=" << spec.bag_size
+              << (BagSizeDist::POISSON == bag_size_dist_ ? " (Poisson mean)"
+                                                         : "")
               << ", precision=" << static_cast<int>(spec.weights_precision)
               << ", memory=" << (table_memory / 1e6) << " MB";
   }
@@ -630,6 +637,13 @@ std::shared_ptr<Kernel> Embedding::config(const folly::dynamic& config_d) {
   if ("int32" != index_dtype && "int64" != index_dtype) {
     LOG(ERROR) << "Embedding index_dtype must be int32 or int64, not "
                << index_dtype;
+    return nullptr;
+  }
+  const auto bag_size_dist =
+      config_d.getDefault("bag_size_dist", "fixed").asString();
+  if ("fixed" != bag_size_dist && "poisson" != bag_size_dist) {
+    LOG(ERROR) << "Embedding bag_size_dist must be fixed or poisson, not "
+               << bag_size_dist;
     return nullptr;
   }
 
@@ -790,7 +804,8 @@ std::shared_ptr<Kernel> Embedding::config(const folly::dynamic& config_d) {
       pooling_mode,
       pregenerated_req_num,
       all_tables,
-      "int32" == index_dtype);
+      "int32" == index_dtype,
+      "poisson" == bag_size_dist ? BagSizeDist::POISSON : BagSizeDist::FIXED);
 }
 
 } // namespace facebook::cea::chips::adsim
