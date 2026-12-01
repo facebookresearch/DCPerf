@@ -12,8 +12,8 @@
 #
 # Prerequisites:
 #   - BUILD_DIR must be set to the benchmark's build directory
-#   - cmake, git, and a C/C++ compiler must be available
-#   - sudo access (to install system dependencies)
+#   - a C/C++ compiler must be available
+#   - sudo access (to install system dependencies, including cmake and git)
 #
 # After sourcing:
 #   - DR_INSTALL is exported, pointing to the DynamoRIO install prefix
@@ -32,17 +32,6 @@ fi
 
 if [ ! -d "${BUILD_DIR}" ]; then
   fail "BUILD_DIR='${BUILD_DIR}' does not exist."
-fi
-
-for cmd in cmake git; do
-  if ! command -v "${cmd}" >/dev/null 2>&1; then
-    fail "'${cmd}' is not installed or not in PATH."
-  fi
-done
-
-# Check for a working C++ compiler (cmake will fail late with a cryptic error)
-if ! command -v c++ >/dev/null 2>&1 && ! command -v g++ >/dev/null 2>&1 && ! command -v clang++ >/dev/null 2>&1; then
-  fail "No C++ compiler found (need c++, g++, or clang++ in PATH)."
 fi
 
 # ---- Build configuration ----
@@ -68,9 +57,20 @@ echo "[DR_TRACE] Building DynamoRIO ${DR_VERSION} from source..."
 # Install system dependencies for DynamoRIO and dr_trace
 echo "[DR_TRACE] Installing system dependencies..."
 if command -v apt-get >/dev/null 2>&1; then
-  sudo apt-get install -y -qq libelf-dev zlib1g-dev liblz4-dev libsnappy-dev
+  sudo apt-get install -y -qq cmake git libelf-dev zlib1g-dev liblz4-dev libsnappy-dev
 elif command -v dnf >/dev/null 2>&1; then
-  sudo dnf install -y -q elfutils-libelf-devel zlib-devel lz4-devel snappy-devel
+  sudo dnf install -y -q cmake git elfutils-libelf-devel zlib-devel lz4-devel snappy-devel
+fi
+
+for cmd in cmake git; do
+  if ! command -v "${cmd}" >/dev/null 2>&1; then
+    fail "'${cmd}' is not installed or not in PATH."
+  fi
+done
+
+# Check for a working C++ compiler
+if ! command -v c++ >/dev/null 2>&1 && ! command -v g++ >/dev/null 2>&1 && ! command -v clang++ >/dev/null 2>&1; then
+  fail "No C++ compiler found (need c++, g++, or clang++ in PATH)."
 fi
 
 # Clone with submodules (elfutils is a submodule required by drsyms)
