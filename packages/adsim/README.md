@@ -14,13 +14,13 @@ On x86_64, the install builds PyTorch's C++ libraries from source as static libr
 ## Run Adsim
 ### Job - `adsim_inference_a`
 
-The `adsim_inference_a` job simulates the inference workload for Model A. Like a GPU inference server that batches requests, its server batches requests before their model work:
-- Each request arrives through `TensorDeser` and decoding `Decompress`, then waits in `BatchQueue`, which closes a batch at every multiple of 21.56 ms, so a request waits up to 21.56 ms at any load.
-- When the batch closes, one of the queue's threads deserializes the whole batch (`TensorDeser`) before its requests continue.
-- Each request then runs the CPU part of the model: `TorchScriptOps` (including the dense layers, as `linear` ops on MKL) and `Embedding`. Meanwhile, the queue's threads run the batch's GPU-side work: `Rebatch`, a `TorchScriptOps` program that launches the GPU branch, and `GpuSpinWait`, which spins as a server's threads do while they wait for the GPU.
-- `BatchMerge` waits for every request in the batch and for the GPU-side work, merges the batch's results (`TorchScriptOps` and `GpuSpinWait`), serializes the response (`Serialize`), and then waits before it releases the batch's requests together.
+The `adsim_inference_a` job simulates the inference workload for Model A on a server that batches requests, as a GPU inference server does. Each request runs four stages:
+1. Intake: `TensorDeser`, `Decompress` and two `TorchScriptOps` programs, one for request deserialization (150 sparse features with fresh ids; per-example sort, dedup and pad) and one for code spread (22,000 calls into 16,384 generated functions; interim, synthetic).
+2. Batching: `BatchQueue` closes a batch every 21.56 ms and deserializes it once (`TensorDeser`).
+3. CPU model, at most 16 requests of a batch at once: `TorchScriptOps` (dense layers as `linear` ops on MKL; preprocessing, dense and postprocessing lists interleaved) and `Embedding` (Poisson bag lengths). Two programs run in `RequestWork`, repeated in proportion to the request's examples. In parallel, the queue runs the batch's GPU-side work: `Rebatch`, a GPU-launch program and `GpuSpinWait`.
+4. Merge: `BatchMerge` waits for the GPU-side work and the batch's slowest request, runs the merge (`TorchScriptOps`, `GpuSpinWait`) and `Serialize`, and releases the batch after a final wait.
 
-Each request draws its number of examples from `examples_model_a.dist`, a histogram of examples per request. The batch-level work and the final wait grow with the batch's total examples, so latency rises with load. The `TorchScriptOps` kernels run ATen operators through libtorch, so the server is `adsim_server_torch` (`--server-binary adsim_server_torch`), which the install builds next to `adsim_server`. To configure the client-server benchmark, follow these steps:
+Examples per request come from `examples_model_a.dist`. Batch work and the final wait scale with the batch's examples, and `RequestWork` with the request's, so latency rises with load. The server is `adsim_server_torch` (`--server-binary adsim_server_torch`), which links libtorch and is built next to `adsim_server`. To run the client-server benchmark:
 1. Start the server
 ~~~bash
 # Setup the server
