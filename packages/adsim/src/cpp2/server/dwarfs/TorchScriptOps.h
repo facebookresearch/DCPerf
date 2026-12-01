@@ -49,6 +49,7 @@ class TorchScriptOps : public Kernel {
    * @param  $input_str  A string labeling the program shared across fanouts
    * @param  $interleave  0, or a seed to run the operators' calls in one
    *                      shuffled straight-line sequence
+   * @param  $deser  Requests to deserialize before the operators
    */
   explicit TorchScriptOps(
       std::vector<torchscript_ops::OpSpec> specs,
@@ -56,13 +57,15 @@ class TorchScriptOps : public Kernel {
       torchscript_ops::GraphSpec graph,
       torchscript_ops::ChaseSpec chase,
       std::string input_str,
-      uint64_t interleave = 0)
+      uint64_t interleave = 0,
+      torchscript_ops::DeserSpec deser = {})
       : specs_(std::move(specs)),
         nbuffers_(nbuffers),
         graph_(std::move(graph)),
         chase_(chase),
         input_str_(std::move(input_str)),
-        interleave_(interleave) {}
+        interleave_(interleave),
+        deser_(deser) {}
 
   std::string init(
       std::shared_ptr<AdSimHandleObjs> h_objs,
@@ -71,7 +74,7 @@ class TorchScriptOps : public Kernel {
     program_ = h_objs->get_shared_ptr_default<torchscript_ops::Program>(
         input_str_ + ".program", [&]() {
           return torchscript_ops::compileProgram(
-              specs_, nbuffers_, graph_, chase_, interleave_);
+              specs_, nbuffers_, graph_, chase_, interleave_, deser_);
         });
     return folly::to<std::string>(
         "TorchScriptOps: ", input_str_, " ", program_->describe());
@@ -105,7 +108,11 @@ class TorchScriptOps : public Kernel {
    * "rows", "cols", "zipf_s", "cover", "templates", "seed", and "dtypes"
    * shape the generated graph, which runs if "nops" is positive.
    * "chase_len", "chase_lines", and "chase_width" shape the pointer chase,
-   * which runs if "chase_len" is positive.
+   * which runs if "chase_len" is positive. "deser_features", "deser_dense",
+   * "deser_rows", "deser_cols", "deser_dense_cols", and "deser_reps" shape the
+   * request deserialized first, if it has features; "deser_fresh" gives every
+   * request new ids and item lengths, and a positive "deser_pad" sorts,
+   * deduplicates and pads each item's ids to that width.
    *
    * @param  $config_d  Dynamic container of configuration
    * @return  A configured TorchScriptOps kernel
@@ -155,13 +162,28 @@ class TorchScriptOps : public Kernel {
     chase.width = static_cast<int>(
         config_d.getDefault("chase_width", chase.width).asInt());
     chase.seed = graph.seed;
+    torchscript_ops::DeserSpec deser;
+    deser.features = static_cast<int>(
+        config_d.getDefault("deser_features", deser.features).asInt());
+    deser.dense = static_cast<int>(
+        config_d.getDefault("deser_dense", deser.dense).asInt());
+    deser.rows = config_d.getDefault("deser_rows", deser.rows).asInt();
+    deser.cols = config_d.getDefault("deser_cols", deser.cols).asInt();
+    deser.dense_cols =
+        config_d.getDefault("deser_dense_cols", deser.dense_cols).asInt();
+    deser.reps =
+        static_cast<int>(config_d.getDefault("deser_reps", deser.reps).asInt());
+    deser.fresh = config_d.getDefault("deser_fresh", deser.fresh).asBool();
+    deser.pad = config_d.getDefault("deser_pad", deser.pad).asInt();
+    deser.seed = graph.seed;
     return std::make_shared<TorchScriptOps>(
         std::move(specs),
         static_cast<int>(config_d.getDefault("nbuffers", 16).asInt()),
         std::move(graph),
         chase,
         config_d.getDefault("input", "torchscriptops").asString(),
-        static_cast<uint64_t>(config_d.getDefault("interleave", 0).asInt()));
+        static_cast<uint64_t>(config_d.getDefault("interleave", 0).asInt()),
+        deser);
   }
 
  private:
@@ -171,6 +193,7 @@ class TorchScriptOps : public Kernel {
   torchscript_ops::ChaseSpec chase_;
   std::string input_str_;
   uint64_t interleave_;
+  torchscript_ops::DeserSpec deser_;
   std::shared_ptr<torchscript_ops::Program> program_;
   folly::ThreadLocalPtr<torchscript_ops::Frame> frames_;
 };

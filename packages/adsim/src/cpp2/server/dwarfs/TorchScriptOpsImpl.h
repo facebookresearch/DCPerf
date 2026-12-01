@@ -217,11 +217,35 @@ struct ChaseSpec {
   uint64_t seed = 1;
 };
 
+/* A request deserialized before the program runs: a pickled dict of
+ * `features` sparse features, each a (lengths, ids, weights) tuple over `rows`
+ * items with up to `cols` ids per item, `dense` rows x `dense_cols` float
+ * tensors, and a few scalars. The tensors' bytes travel beside the pickle and
+ * are copied into tensors first; the unpickled features are then coalesced
+ * into a dict of (offsets, hashed ids, weights).
+ */
+struct DeserSpec {
+  int features = 0; // 0 disables deserialization unless dense is positive.
+  int dense = 0;
+  int64_t rows = 8;
+  int64_t cols = 12;
+  int64_t dense_cols = 32;
+  int reps = 1; // Requests deserialized per fire.
+  // New id values and per-item lengths (the same totals) for every request,
+  // instead of a few pre-generated requests deserialized again and again.
+  bool fresh = false;
+  // If positive, each item's ids are sorted, deduplicated, bounds-checked and
+  // padded to this many columns after hashing.
+  int64_t pad = 0;
+  uint64_t seed = 1;
+};
+
 /* One thread's workspace and tensor handles for running a Program. */
 class Frame {
  public:
   virtual ~Frame() = default;
-  // Runs the ops on random buffers, then the graph, then the chase.
+  // Deserializes requests, then runs the ops on random buffers, then the graph,
+  // then the chase.
   virtual int64_t fire() = 0;
   // Runs every op on buffer `b`, without the graph.
   virtual int64_t fireBuffer(int b) = 0;
@@ -249,13 +273,16 @@ class Program {
  *                      run all calls as one straight-line sequence in a
  *                      shuffled order, as a model's forward interleaves its
  *                      operators
+ * @param  $deser  Requests to deserialize before the operators; `nbuffers`
+ *                 different requests are drawn at random
  */
 std::shared_ptr<Program> compileProgram(
     const std::vector<OpSpec>& specs,
     int nbuffers,
     const GraphSpec& graph,
     const ChaseSpec& chase = {},
-    uint64_t interleave = 0);
+    uint64_t interleave = 0,
+    const DeserSpec& deser = {});
 
 /* Names of the op templates a generated graph draws from. */
 std::vector<std::string> templateNames();
