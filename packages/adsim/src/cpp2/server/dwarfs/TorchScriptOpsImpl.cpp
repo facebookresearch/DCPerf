@@ -16,8 +16,11 @@
 
 #include <cea/chips/adsim/cpp2/server/dwarfs/TorchScriptOpsImpl.h>
 
+#include <cea/chips/adsim/cpp2/server/dwarfs/FeaturePreprocImpl.h>
+
 #include <ATen/CPUGeneratorImpl.h>
 #include <torch/csrc/jit/codegen/fuser/interface.h> // @manual=//caffe2:torch-cpp-cpu
+#include <torch/csrc/jit/serialization/pickle.h> // @manual=//caffe2:torch-cpp-cpu
 #include <torch/script.h>
 #include <torch/torch.h>
 
@@ -665,6 +668,101 @@ void configureTorchOnce() {
   }();
 }
 
+/* A pickled request: the pickle refers to its tensors by index, and their
+ * bytes follow in `blob`, as a request carries them beside its structure.
+ */
+struct Request {
+  struct TensorBytes {
+    std::vector<int64_t> sizes;
+    at::ScalarType type;
+    size_t offset;
+    size_t nbytes;
+  };
+  std::vector<char> pickle;
+  std::vector<char> blob;
+  std::vector<TensorBytes> tensors;
+  // Table index of each sparse feature's lengths; its ids follow.
+  std::vector<size_t> sparse;
+};
+
+Request makeRequest(const DeserSpec& d, uint64_t seed) {
+  std::mt19937_64 rng(seed);
+  auto gen = at::make_generator<at::CPUGeneratorImpl>(seed);
+  c10::impl::GenericDict dict(c10::StringType::get(), c10::AnyType::get());
+  dict.insert("request_id", static_cast<int64_t>(rng() >> 1));
+  dict.insert("num_items", d.rows);
+  dict.insert("model", std::string("ranker"));
+  dict.insert(
+      "experiments",
+      c10::List<int64_t>(
+          {static_cast<int64_t>(rng() % 1000),
+           static_cast<int64_t>(rng() % 1000),
+           static_cast<int64_t>(rng() % 1000)}));
+  for (int i = 0; d.features > i; ++i) {
+    std::vector<int32_t> lengths(d.rows);
+    int64_t total = 0;
+    for (auto& v : lengths) {
+      v = static_cast<int32_t>(rng() % (d.cols + 1));
+      total += v;
+    }
+    dict.insert(
+        "sparse_" + std::to_string(i),
+        c10::ivalue::Tuple::create(
+            at::tensor(lengths, at::kInt),
+            at::randint(int64_t{1} << 40, {total}, gen, at::kLong),
+            at::rand({total}, gen)));
+  }
+  for (int i = 0; d.dense > i; ++i) {
+    dict.insert(
+        "dense_" + std::to_string(i), at::rand({d.rows, d.dense_cols}, gen));
+  }
+  Request r;
+  std::vector<at::Tensor> table;
+  r.pickle = torch::jit::pickle(dict, &table);
+  for (const auto& t : table) {
+    const at::Tensor c = t.contiguous();
+    r.tensors.push_back(
+        {c.sizes().vec(), c.scalar_type(), r.blob.size(), c.nbytes()});
+    const auto* p = static_cast<const char*>(c.const_data_ptr());
+    r.blob.insert(r.blob.end(), p, p + c.nbytes());
+  }
+  // The pickler numbers tensors in the order it meets them: each feature's
+  // lengths, ids and weights, then the dense features.
+  for (int i = 0; d.features > i; ++i) {
+    const size_t k = 3 * static_cast<size_t>(i);
+    if (r.tensors.size() <= k + 1 || at::kInt != r.tensors[k].type ||
+        at::kLong != r.tensors[k + 1].type) {
+      throw std::logic_error("unexpected tensor order in a pickled request");
+    }
+    r.sparse.push_back(k);
+  }
+  return r;
+}
+
+// int64 ids hashed with salt into [0, maxValue)
+at::Tensor hashedIds(const at::Tensor& ids, int64_t salt, int64_t maxValue) {
+  const at::Tensor in = ids.contiguous();
+  at::Tensor out = at::empty({in.numel()}, in.options());
+  preproc::hashIds(
+      in.const_data_ptr<int64_t>(),
+      in.numel(),
+      static_cast<uint64_t>(salt),
+      maxValue,
+      out.mutable_data_ptr<int64_t>());
+  return out;
+}
+
+// The offsets of int32 lengths
+at::Tensor offsetsOf(const at::Tensor& lengths) {
+  const at::Tensor in = lengths.contiguous();
+  at::Tensor out = at::empty({in.numel() + 1}, in.options());
+  preproc::lengthsToOffsets(
+      in.const_data_ptr<int32_t>(),
+      in.numel(),
+      out.mutable_data_ptr<int32_t>());
+  return out;
+}
+
 class ProgramImpl : public Program,
                     public std::enable_shared_from_this<ProgramImpl> {
  public:
@@ -673,11 +771,27 @@ class ProgramImpl : public Program,
       int nbuffers,
       const GraphSpec& graph,
       const ChaseSpec& chase,
-      uint64_t interleave)
-      : graph_(graph), chase_(chase) {
-    if (specs.empty() && 0 >= graph.nops && 0 >= chase.len) {
+      uint64_t interleave,
+      const DeserSpec& deser)
+      : graph_(graph), chase_(chase), deser_(deser) {
+    const bool deserialize = 0 < deser.features || 0 < deser.dense;
+    if (specs.empty() && 0 >= graph.nops && 0 >= chase.len && !deserialize) {
       throw std::invalid_argument(
-          "TorchScriptOps needs ops, a graph, or a chase");
+          "TorchScriptOps needs ops, a graph, a chase, or a request");
+    }
+    if (deserialize) {
+      if (0 > deser.features || 0 > deser.dense || 1 > deser.rows ||
+          0 > deser.cols || 1 > deser.dense_cols || 1 > deser.reps ||
+          0 > deser.pad) {
+        throw std::invalid_argument(
+            "TorchScriptOps request needs non-negative features, dense, cols "
+            "and pad, and positive rows, dense_cols and reps");
+      }
+      for (int b = 0; std::max(1, nbuffers) > b; ++b) {
+        requests_.push_back(makeRequest(deser, deser.seed * 1000003 + b));
+        requestBytes_ +=
+            requests_.back().pickle.size() + requests_.back().blob.size();
+      }
     }
     for (size_t i = 0; specs.size() > i; ++i) {
       inputs_.push_back(
@@ -733,13 +847,22 @@ class ProgramImpl : public Program,
         next[order[i] * kLineInts] = order[(i + 1) % chase.lines] * kLineInts;
       }
     }
-    cu_ = torch::jit::compile(source_);
+    cu_ = source_.empty() ? std::make_shared<torch::jit::CompilationUnit>()
+                          : torch::jit::compile(source_);
   }
 
   std::unique_ptr<Frame> newFrame(uint64_t seed) const override;
 
   std::string describe() const override {
     std::ostringstream s;
+    if (!requests_.empty()) {
+      s << deser_.reps << " x request of " << deser_.features << " sparse and "
+        << deser_.dense << " dense features x " << deser_.rows << " items ("
+        << requests_.size() << " requests, " << requestBytes_ << "B"
+        << (deser_.fresh ? ", fresh ids" : "")
+        << (0 < deser_.pad ? ", sorted and padded" : "") << ")"
+        << (0 < nops_ || 0 < graph_.nops || 0 < chase_.len ? ", " : "");
+    }
     if (0 < nops_) {
       s << nops_ << " op calls on " << inputBytes_ << "B inputs";
     }
@@ -769,6 +892,9 @@ class ProgramImpl : public Program,
 
   GraphSpec graph_;
   ChaseSpec chase_;
+  DeserSpec deser_;
+  std::vector<Request> requests_;
+  int64_t requestBytes_ = 0;
   std::vector<const DType*> dtypes_;
   Inputs inputs_;
   int64_t nops_ = 0;
@@ -823,6 +949,15 @@ class FrameImpl : public Frame {
   int64_t fire() override {
     c10::InferenceMode guard;
     int64_t n = 0;
+    for (int i = 0; !program_->requests_.empty() && program_->deser_.reps > i;
+         ++i) {
+      const Request& r =
+          program_->requests_[rng_() % program_->requests_.size()];
+      n += deserialize(
+          r,
+          program_->deser_.fresh ? refresh(r) : r.blob,
+          program_->deser_.pad);
+    }
     if (opsFn_) {
       const int nbuffers = program_->inputs_[0]->nbuffers();
       for (size_t i = 0; ix_.size() > i; ++i) {
@@ -861,6 +996,95 @@ class FrameImpl : public Frame {
   }
 
  private:
+  // A copy of the request's tensor bytes with new ids and item lengths
+  const std::vector<char>& refresh(const Request& r) {
+    blob_ = r.blob;
+    for (const size_t k : r.sparse) {
+      const auto& lt = r.tensors.at(k);
+      const auto& it = r.tensors.at(k + 1);
+      auto* lengths = reinterpret_cast<int32_t*>(blob_.data() + lt.offset);
+      auto* ids = reinterpret_cast<int64_t*>(blob_.data() + it.offset);
+      const auto items = static_cast<uint64_t>(lt.sizes[0]);
+      const auto total = static_cast<int64_t>(it.nbytes / sizeof(int64_t));
+      std::fill(lengths, lengths + items, 0);
+      for (int64_t j = 0; total > j; ++j) {
+        const uint64_t x = rng_();
+        ++lengths[(x >> 40) % items];
+        ids[j] = static_cast<int64_t>(x & ((uint64_t{1} << 40) - 1));
+      }
+    }
+    return blob_;
+  }
+
+  // Read a request's tensors, unpickle it, and coalesce its features; with a
+  // positive pad, also sort, deduplicate and pad each item's ids
+  static int64_t
+  deserialize(const Request& r, const std::vector<char>& blob, int64_t pad) {
+    constexpr int64_t kHashRange = int64_t{1} << 30;
+    std::vector<at::Tensor> table;
+    table.reserve(r.tensors.size());
+    for (const auto& t : r.tensors) {
+      const auto options = at::TensorOptions().dtype(t.type);
+      void* p = const_cast<char*>(blob.data() + t.offset);
+      if (at::kFloat == t.type) {
+        table.push_back(at::from_blob(p, t.sizes, options).clone());
+      } else {
+        at::Tensor x = at::empty({0}, options);
+        x.resize_(t.sizes);
+        std::memcpy(x.mutable_data_ptr(), p, t.nbytes);
+        table.push_back(std::move(x));
+      }
+    }
+    const c10::IValue request =
+        torch::jit::unpickle(r.pickle.data(), r.pickle.size(), nullptr, table);
+    c10::impl::GenericDict features(
+        c10::StringType::get(), c10::AnyType::get());
+    int64_t n = 0;
+    int64_t salt = 0;
+    for (const auto& e : request.toGenericDict()) {
+      const c10::IValue& v = e.value();
+      ++salt;
+      if (v.isTuple()) {
+        const auto& f = v.toTupleRef().elements();
+        at::Tensor hashed = hashedIds(f[1].toTensor(), salt, kHashRange);
+        n += hashed.numel();
+        if (0 < pad) {
+          const at::Tensor lengths = f[0].toTensor().contiguous();
+          const int64_t items = lengths.numel();
+          at::Tensor kept = at::empty({items}, lengths.options());
+          const int64_t total = preproc::sortUniqueSegments(
+              hashed.mutable_data_ptr<int64_t>(),
+              lengths.const_data_ptr<int32_t>(),
+              items,
+              kept.mutable_data_ptr<int32_t>());
+          at::Tensor dense = at::empty({items, pad}, hashed.options());
+          preproc::padSegments(
+              hashed.const_data_ptr<int64_t>(),
+              kept.const_data_ptr<int32_t>(),
+              items,
+              pad,
+              kHashRange,
+              dense.mutable_data_ptr<int64_t>());
+          n += total;
+          features.insert(
+              e.key(),
+              c10::ivalue::Tuple::create(offsetsOf(kept), std::move(dense)));
+          continue;
+        }
+        features.insert(
+            e.key(),
+            c10::ivalue::Tuple::create(
+                offsetsOf(f[0].toTensor()),
+                std::move(hashed),
+                f[2].toTensor()));
+      } else if (v.isTensor()) {
+        n += v.toTensor().numel();
+        features.insert(e.key(), v.toTensor().contiguous());
+      }
+    }
+    return n + static_cast<int64_t>(features.size());
+  }
+
   int64_t runOps() {
     std::vector<c10::IValue> stack = {ws_, ix_};
     stack.insert(stack.end(), args_.begin(), args_.end());
@@ -869,6 +1093,7 @@ class FrameImpl : public Frame {
 
   std::shared_ptr<const ProgramImpl> program_;
   std::mt19937_64 rng_;
+  std::vector<char> blob_; // Tensor bytes of a fresh request.
   torch::jit::Function* opsFn_ = nullptr;
   std::vector<c10::IValue> args_;
   c10::List<at::Tensor> ws_;
@@ -894,11 +1119,12 @@ std::shared_ptr<Program> compileProgram(
     int nbuffers,
     const GraphSpec& graph,
     const ChaseSpec& chase,
-    uint64_t interleave) {
+    uint64_t interleave,
+    const DeserSpec& deser) {
   configureTorchOnce();
   c10::InferenceMode guard;
-  auto program =
-      std::make_shared<ProgramImpl>(specs, nbuffers, graph, chase, interleave);
+  auto program = std::make_shared<ProgramImpl>(
+      specs, nbuffers, graph, chase, interleave, deser);
   auto frame = program->newFrame(/*seed=*/0);
   for (size_t i = 0; 4 * std::max<size_t>(1, graph.dtypes.size()) > i; ++i) {
     frame->fire();
