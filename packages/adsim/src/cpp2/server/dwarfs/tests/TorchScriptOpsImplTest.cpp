@@ -462,7 +462,14 @@ TEST(TorchScriptOpsImplTest, RejectsBadSpecs) {
   expectRejected(withGraph(g), "lists a template twice");
 
   expectRejected(
-      []() { compileProgram({}, 1, {}); }, "needs ops, a graph, or a chase");
+      []() { compileProgram({}, 1, {}); },
+      "needs ops, a graph, a chase, or a request");
+  DeserSpec deser;
+  deser.features = 2;
+  deser.rows = 0;
+  expectRejected(
+      [deser]() { compileProgram({}, 1, {}, {}, 0, deser); },
+      "request needs non-negative features");
   auto withChase = [](const ChaseSpec& c) {
     return [c]() { compileProgram({}, 1, {}, c); };
   };
@@ -664,6 +671,66 @@ TEST(TorchScriptOpsImplTest, ThreadsShareProgram) {
     thread.join();
   }
   EXPECT_EQ(mismatches.load(), 0);
+}
+
+// A request's fire counts its ids, its dense values and one per feature
+TEST(TorchScriptOpsImplTest, RequestFireCountsItsFeatures) {
+  DeserSpec d;
+  d.features = 3;
+  d.dense = 2;
+  d.rows = 4;
+  d.cols = 5;
+  d.dense_cols = 6;
+  const auto program = compileProgram({}, 1, {}, {}, 0, d);
+  EXPECT_NE(
+      program->describe().find("request of 3 sparse and 2 dense"),
+      std::string::npos)
+      << program->describe();
+  auto frame = program->newFrame(1);
+  const int64_t n = frame->fire();
+  const int64_t fixed = d.dense * d.rows * d.dense_cols + d.features + d.dense;
+  EXPECT_LE(fixed, n);
+  EXPECT_GE(fixed + d.features * d.rows * d.cols, n);
+  // The one pre-generated request, deserialized again
+  EXPECT_EQ(frame->fire(), n);
+}
+
+// Fresh requests keep each feature's number of ids, so a fire counts as much
+// as with the pre-generated request
+TEST(TorchScriptOpsImplTest, FreshRequestsKeepTheirSize) {
+  DeserSpec d;
+  d.features = 4;
+  d.rows = 8;
+  d.cols = 12;
+  const int64_t n = compileProgram({}, 1, {}, {}, 0, d)->newFrame(1)->fire();
+  d.fresh = true;
+  const auto program = compileProgram({}, 1, {}, {}, 0, d);
+  EXPECT_NE(program->describe().find("fresh ids"), std::string::npos);
+  auto frame = program->newFrame(1);
+  for (int i = 0; 4 > i; ++i) {
+    EXPECT_EQ(frame->fire(), n);
+  }
+}
+
+// Padded, a fire also counts the ids each item keeps after deduplication
+TEST(TorchScriptOpsImplTest, PaddedRequestsCountTheIdsKept) {
+  DeserSpec d;
+  d.features = 4;
+  d.rows = 8;
+  d.cols = 12;
+  d.fresh = true;
+  const int64_t n = compileProgram({}, 1, {}, {}, 0, d)->newFrame(1)->fire();
+  const int64_t ids = n - d.features;
+  ASSERT_LT(0, ids);
+  d.pad = 8;
+  const auto program = compileProgram({}, 1, {}, {}, 0, d);
+  EXPECT_NE(program->describe().find("sorted and padded"), std::string::npos);
+  auto frame = program->newFrame(1);
+  for (int i = 0; 4 > i; ++i) {
+    const int64_t m = frame->fire();
+    EXPECT_LT(n, m);
+    EXPECT_GE(n + ids, m);
+  }
 }
 
 } // namespace
