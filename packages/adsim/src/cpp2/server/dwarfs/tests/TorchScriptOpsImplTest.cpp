@@ -463,7 +463,7 @@ TEST(TorchScriptOpsImplTest, RejectsBadSpecs) {
 
   expectRejected(
       []() { compileProgram({}, 1, {}); },
-      "needs ops, a graph, a chase, or a request");
+      "needs ops, a graph, a chase, a request, or calls");
   DeserSpec deser;
   deser.features = 2;
   deser.rows = 0;
@@ -731,6 +731,23 @@ TEST(TorchScriptOpsImplTest, PaddedRequestsCountTheIdsKept) {
     EXPECT_LT(n, m);
     EXPECT_GE(n + ids, m);
   }
+}
+
+// A program of spread calls alone runs, and names its calls and functions
+TEST(TorchScriptOpsImplTest, SpreadCallsRun) {
+  SpreadSpec spread;
+  spread.methods = 64;
+  spread.calls = 100;
+  const auto program = compileProgram({}, 1, {}, {}, 0, {}, spread);
+  EXPECT_NE(
+      program->describe().find("100 calls into 64 small functions"),
+      std::string::npos)
+      << program->describe();
+  program->newFrame(1)->fire();
+  spread.methods = 0;
+  expectRejected(
+      [spread]() { compileProgram({}, 1, {}, {}, 0, {}, spread); },
+      "code spread needs 1 to 65536 methods");
 }
 
 } // namespace

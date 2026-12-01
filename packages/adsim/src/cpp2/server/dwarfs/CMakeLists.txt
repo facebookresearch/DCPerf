@@ -206,6 +206,7 @@ target_compile_options(dwarfs PRIVATE ${COROUTINES_FLAG})
 
 if(ADSIM_TORCHSCRIPT_OPS)
     add_library(torchscriptops
+        CodeSpreadImpl.h
         FeaturePreprocImpl.h
         TorchScriptOps.h
         TorchScriptOpsImpl.h

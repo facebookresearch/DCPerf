@@ -16,6 +16,7 @@
 
 #include <cea/chips/adsim/cpp2/server/dwarfs/TorchScriptOpsImpl.h>
 
+#include <cea/chips/adsim/cpp2/server/dwarfs/CodeSpreadImpl.h>
 #include <cea/chips/adsim/cpp2/server/dwarfs/FeaturePreprocImpl.h>
 
 #include <ATen/CPUGeneratorImpl.h>
@@ -772,12 +773,20 @@ class ProgramImpl : public Program,
       const GraphSpec& graph,
       const ChaseSpec& chase,
       uint64_t interleave,
-      const DeserSpec& deser)
-      : graph_(graph), chase_(chase), deser_(deser) {
+      const DeserSpec& deser,
+      const SpreadSpec& spread)
+      : graph_(graph), chase_(chase), deser_(deser), spread_(spread) {
     const bool deserialize = 0 < deser.features || 0 < deser.dense;
-    if (specs.empty() && 0 >= graph.nops && 0 >= chase.len && !deserialize) {
+    if (specs.empty() && 0 >= graph.nops && 0 >= chase.len && !deserialize &&
+        0 >= spread.calls) {
       throw std::invalid_argument(
-          "TorchScriptOps needs ops, a graph, a chase, or a request");
+          "TorchScriptOps needs ops, a graph, a chase, a request, or calls");
+    }
+    if (0 < spread.calls) {
+      spreadOrder_ = code_spread::methods(
+          static_cast<uint32_t>(std::clamp<int64_t>(
+              spread.methods, 0, code_spread::kMaxMethods + 1)),
+          spread.seed);
     }
     if (deserialize) {
       if (0 > deser.features || 0 > deser.dense || 1 > deser.rows ||
@@ -863,6 +872,11 @@ class ProgramImpl : public Program,
         << (0 < deser_.pad ? ", sorted and padded" : "") << ")"
         << (0 < nops_ || 0 < graph_.nops || 0 < chase_.len ? ", " : "");
     }
+    if (0 < spread_.calls) {
+      s << spread_.calls << " calls into " << spreadOrder_.size()
+        << " small functions"
+        << (0 < nops_ || 0 < graph_.nops || 0 < chase_.len ? ", " : "");
+    }
     if (0 < nops_) {
       s << nops_ << " op calls on " << inputBytes_ << "B inputs";
     }
@@ -893,6 +907,8 @@ class ProgramImpl : public Program,
   GraphSpec graph_;
   ChaseSpec chase_;
   DeserSpec deser_;
+  SpreadSpec spread_;
+  std::vector<code_spread::Method> spreadOrder_;
   std::vector<Request> requests_;
   int64_t requestBytes_ = 0;
   std::vector<const DType*> dtypes_;
@@ -911,6 +927,9 @@ class FrameImpl : public Frame {
   FrameImpl(std::shared_ptr<const ProgramImpl> program, uint64_t seed)
       : program_(std::move(program)), rng_(seed) {
     c10::InferenceMode guard;
+    if (!program_->spreadOrder_.empty()) {
+      spreadPos_ = rng_() % program_->spreadOrder_.size();
+    }
     if (!program_->inputs_.empty()) {
       Ops ops = buildOps(program_->inputs_, /*interleave=*/0);
       args_ = std::move(ops.args);
@@ -957,6 +976,13 @@ class FrameImpl : public Frame {
           r,
           program_->deser_.fresh ? refresh(r) : r.blob,
           program_->deser_.pad);
+    }
+    if (!program_->spreadOrder_.empty()) {
+      n += code_spread::run(
+          program_->spreadOrder_,
+          program_->spread_.calls,
+          &spreadPos_,
+          spreadState_);
     }
     if (opsFn_) {
       const int nbuffers = program_->inputs_[0]->nbuffers();
@@ -1093,6 +1119,8 @@ class FrameImpl : public Frame {
 
   std::shared_ptr<const ProgramImpl> program_;
   std::mt19937_64 rng_;
+  size_t spreadPos_ = 0;
+  uint32_t spreadState_[4] = {1, 2, 3, 4};
   std::vector<char> blob_; // Tensor bytes of a fresh request.
   torch::jit::Function* opsFn_ = nullptr;
   std::vector<c10::IValue> args_;
@@ -1120,11 +1148,12 @@ std::shared_ptr<Program> compileProgram(
     const GraphSpec& graph,
     const ChaseSpec& chase,
     uint64_t interleave,
-    const DeserSpec& deser) {
+    const DeserSpec& deser,
+    const SpreadSpec& spread) {
   configureTorchOnce();
   c10::InferenceMode guard;
   auto program = std::make_shared<ProgramImpl>(
-      specs, nbuffers, graph, chase, interleave, deser);
+      specs, nbuffers, graph, chase, interleave, deser, spread);
   auto frame = program->newFrame(/*seed=*/0);
   for (size_t i = 0; 4 * std::max<size_t>(1, graph.dtypes.size()) > i; ++i) {
     frame->fire();

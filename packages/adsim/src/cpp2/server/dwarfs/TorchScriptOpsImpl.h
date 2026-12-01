@@ -240,12 +240,23 @@ struct DeserSpec {
   uint64_t seed = 1;
 };
 
+/* Calls into a fixed set of small distinct functions, `methods` of them
+ * (1 to 65536, ~48 bytes each), in a shuffled order shared by all threads; each
+ * fire makes `calls` calls, continuing where this thread left off. A synthetic
+ * stand-in for request code spread over many functions.
+ */
+struct SpreadSpec {
+  int64_t methods = 0;
+  int64_t calls = 0; // 0 disables the calls.
+  uint64_t seed = 1;
+};
+
 /* One thread's workspace and tensor handles for running a Program. */
 class Frame {
  public:
   virtual ~Frame() = default;
-  // Deserializes requests, then runs the ops on random buffers, then the graph,
-  // then the chase.
+  // Deserializes requests, makes the spread calls, then runs the ops on random
+  // buffers, then the graph, then the chase.
   virtual int64_t fire() = 0;
   // Runs every op on buffer `b`, without the graph.
   virtual int64_t fireBuffer(int b) = 0;
@@ -275,6 +286,7 @@ class Program {
  *                      operators
  * @param  $deser  Requests to deserialize before the operators; `nbuffers`
  *                 different requests are drawn at random
+ * @param  $spread  Calls into many small functions, after deserialization
  */
 std::shared_ptr<Program> compileProgram(
     const std::vector<OpSpec>& specs,
@@ -282,7 +294,8 @@ std::shared_ptr<Program> compileProgram(
     const GraphSpec& graph,
     const ChaseSpec& chase = {},
     uint64_t interleave = 0,
-    const DeserSpec& deser = {});
+    const DeserSpec& deser = {},
+    const SpreadSpec& spread = {});
 
 /* Names of the op templates a generated graph draws from. */
 std::vector<std::string> templateNames();
