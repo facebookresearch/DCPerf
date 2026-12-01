@@ -2,8 +2,9 @@
 # shellcheck disable=SC1091
 # Build PyTorch's C++ libraries from source as static libraries, so that adsim_server_torch links
 # libtorch, its dependencies and MKL into one binary (x86_64).
-# The release, compiler version and build options match the PyPI CPU wheel that install_fbgemm.sh
-# installs, and MKL is the wheel's version, linked statically as the wheel does.
+# The release and build options match the PyPI CPU wheel that install_fbgemm.sh installs, and MKL
+# is the wheel's version, linked statically as the wheel does. The compiler is the server's clang,
+# with AdSim's sample profile (config.sh) unless ADSIM_SAMPLE_PROFILE is empty.
 
 set -euo pipefail
 
@@ -19,19 +20,7 @@ TORCH_DEPS=(pthreadpool cpuinfo pytorch_qnnpack nnpack fbgemm ittnotify tensorpi
   dnnl jitprofiling clog asmjit tensorpipe_uv onnx onnx_proto protobuf)
 MKL_LIBS=(mkl_intel_lp64 mkl_gnu_thread mkl_core)
 
-# The wheel is built with GCC 13
-if command -v dnf > /dev/null 2>&1; then
-  sudo dnf install -y gcc-toolset-13-gcc gcc-toolset-13-gcc-c++
-  CC=/opt/rh/gcc-toolset-13/root/usr/bin/gcc
-  CXX=/opt/rh/gcc-toolset-13/root/usr/bin/g++
-elif command -v apt-get > /dev/null 2>&1; then
-  sudo apt-get install -y gcc-13 g++-13
-  CC=gcc-13
-  CXX=g++-13
-else
-  echo "Error: No supported package manager found (dnf, and apt-get)"
-  exit 1
-fi
+PROFILE_FLAGS="$(sample_profile_flags)"
 
 mkdir -p "${LIBTORCH_STATIC_DIR}"
 quiet_pushd "${LIBTORCH_STATIC_DIR}"
@@ -51,7 +40,8 @@ CMAKE_PREFIX_PATH="${LIBTORCH_STATIC_DIR}/venv" PYTORCH_BUILD_VERSION="${PYTORCH
   PYTORCH_BUILD_NUMBER=1 cmake -S "pytorch-v${PYTORCH_VERSION}" -B build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX="${LIBTORCH_STATIC_DIR}/install" \
-  -DCMAKE_C_COMPILER="${CC}" -DCMAKE_CXX_COMPILER="${CXX}" \
+  -DCMAKE_C_COMPILER="${ADSIM_C_COMPILER}" -DCMAKE_CXX_COMPILER="${ADSIM_CXX_COMPILER}" \
+  -DCMAKE_C_FLAGS="${PROFILE_FLAGS}" -DCMAKE_CXX_FLAGS="${PROFILE_FLAGS}" \
   -DPython_EXECUTABLE="${LIBTORCH_STATIC_DIR}/venv/bin/python" \
   -DPYTHON_EXECUTABLE="${LIBTORCH_STATIC_DIR}/venv/bin/python" \
   -DBUILD_SHARED_LIBS=OFF -DBUILD_PYTHON=OFF -DBUILD_TEST=OFF -DBUILD_BINARY=OFF \

@@ -80,6 +80,7 @@ build_adsim() {
   cp -R "${BENCHPRESS_ROOT}/packages/adsim/src" "${BUILD_DIR}/adsim"
   cp -R "${BENCHPRESS_ROOT}/packages/adsim/patches" "${BUILD_DIR}"
   cp -R "${BENCHPRESS_ROOT}/packages/adsim/buildfiles" "${BUILD_DIR}"
+  cp -R "${BENCHPRESS_ROOT}/packages/adsim/profiles" "${BUILD_DIR}"
 
   # Execute dependency build followed by main AdSim compilation
   pushd "${BUILD_DIR}" || exit

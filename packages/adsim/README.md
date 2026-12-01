@@ -9,7 +9,7 @@ To install Adsim, execute the following command:
 ./benchpress -b ai install adsim_inference_a
 ```
 
-On x86_64, the install builds PyTorch's C++ libraries from source as static libraries (`build-libtorch-static.sh`), with the release, compiler version (GCC 13) and build options of the PyPI wheel, and links them and MKL into one `adsim_server_torch` binary. This takes about 6 GB of disk and a few minutes of build time on a large host. The link also wraps MKL's check that the CPU is Intel's, so MKL runs its AVX-512 kernels on AMD CPUs too. On aarch64, the server loads the wheel's shared libraries.
+On x86_64, the install builds PyTorch's C++ libraries from source as static libraries (`build-libtorch-static.sh`), with the release and build options of the PyPI wheel, and links them and MKL into one `adsim_server_torch` binary. This takes about 6 GB of disk and a few minutes of build time on a large host. libtorch and the server are compiled by clang with a sample profile of `adsim_server_torch` serving `adsim_inference_a` (`profiles/adsim_server_torch.prof.gz`, `-fprofile-sample-use`), so the compiler lays out each function's code along its measured common path and inlines the hot calls, as profile-guided builds of large C++ servers commonly do. The line tables the profile needs make `adsim_server_torch` about 2.5 GB. Set `ADSIM_SAMPLE_PROFILE=` (empty) at install time to build without the profile. The link also wraps MKL's check that the CPU is Intel's, so MKL runs its AVX-512 kernels on AMD CPUs too. On aarch64, the server loads the wheel's shared libraries.
 
 ## Run Adsim
 ### Job - `adsim_inference_a`
