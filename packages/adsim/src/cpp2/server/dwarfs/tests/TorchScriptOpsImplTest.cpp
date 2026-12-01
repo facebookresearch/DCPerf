@@ -314,6 +314,27 @@ TEST(TorchScriptOpsImplTest, OpsMatchReference) {
   }
 }
 
+// Interleaved, the calls run as one straight-line sequence with the same
+// results
+TEST(TorchScriptOpsImplTest, InterleavedOpsMatchReference) {
+  const auto specs = everyOp();
+  const int nbuffers = 4;
+  const auto program =
+      compileProgram(specs, nbuffers, {}, {}, /*interleave=*/7);
+  EXPECT_EQ(program->source().find("for r in range"), std::string::npos);
+  auto frame = program->newFrame(1);
+  for (int b : {0, nbuffers - 1}) {
+    EXPECT_EQ(frame->fireBuffer(b), totalReps(specs));
+    for (size_t k = 0; specs.size() > k; ++k) {
+      EXPECT_TRUE(matches(
+          specs[k].kind,
+          frame->output(k),
+          expectedOutput(specs, nbuffers, k, b)))
+          << "buffer " << b << ", op " << k;
+    }
+  }
+}
+
 // A fire runs and counts every op rep and chase hop
 TEST(TorchScriptOpsImplTest, FireRunsEveryRepAndHop) {
   const std::vector<OpSpec> specs = {
