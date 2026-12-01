@@ -697,6 +697,15 @@ DCPERF_PERF_RECORD=1 ./benchpress_cli.py run oss_performance_mediawiki_mlp
 After the benchmark finishes, the profile `perf.data` will be available in the
 `benchmark_metrics_<uuid>` folder. (`benchmark_metrics_<uuid>/work` for SparkBench)
 
+### Tracing
+
+FeedSim can record an instruction and memory trace of its server with DynamoRIO
+during the final measurement window. Install with `ENABLE_DR_TRACE=1` and run
+with `DCPERF_DR_TRACE=1`; see
+[Tracing with DynamoRIO](packages/feedsim/README.md#tracing-with-dynamorio).
+To add tracing to another benchmark, see the
+[`dr_trace` library](packages/common/dr_trace/README.md).
+
 ### Expected CPU Utilization
 
 Below is a table of our expectation on CPU utilization of these benchmarks.
