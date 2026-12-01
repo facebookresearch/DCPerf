@@ -50,6 +50,7 @@ class TorchScriptOps : public Kernel {
    * @param  $interleave  0, or a seed to run the operators' calls in one
    *                      shuffled straight-line sequence
    * @param  $deser  Requests to deserialize before the operators
+   * @param  $spread  Calls into many small functions after deserialization
    */
   explicit TorchScriptOps(
       std::vector<torchscript_ops::OpSpec> specs,
@@ -58,14 +59,16 @@ class TorchScriptOps : public Kernel {
       torchscript_ops::ChaseSpec chase,
       std::string input_str,
       uint64_t interleave = 0,
-      torchscript_ops::DeserSpec deser = {})
+      torchscript_ops::DeserSpec deser = {},
+      torchscript_ops::SpreadSpec spread = {})
       : specs_(std::move(specs)),
         nbuffers_(nbuffers),
         graph_(std::move(graph)),
         chase_(chase),
         input_str_(std::move(input_str)),
         interleave_(interleave),
-        deser_(deser) {}
+        deser_(deser),
+        spread_(spread) {}
 
   std::string init(
       std::shared_ptr<AdSimHandleObjs> h_objs,
@@ -74,7 +77,7 @@ class TorchScriptOps : public Kernel {
     program_ = h_objs->get_shared_ptr_default<torchscript_ops::Program>(
         input_str_ + ".program", [&]() {
           return torchscript_ops::compileProgram(
-              specs_, nbuffers_, graph_, chase_, interleave_, deser_);
+              specs_, nbuffers_, graph_, chase_, interleave_, deser_, spread_);
         });
     return folly::to<std::string>(
         "TorchScriptOps: ", input_str_, " ", program_->describe());
@@ -112,7 +115,9 @@ class TorchScriptOps : public Kernel {
    * "deser_rows", "deser_cols", "deser_dense_cols", and "deser_reps" shape the
    * request deserialized first, if it has features; "deser_fresh" gives every
    * request new ids and item lengths, and a positive "deser_pad" sorts,
-   * deduplicates and pads each item's ids to that width.
+   * deduplicates and pads each item's ids to that width. "spread_methods" and
+   * "spread_calls" shape the calls into small functions that follow, if
+   * "spread_calls" is positive.
    *
    * @param  $config_d  Dynamic container of configuration
    * @return  A configured TorchScriptOps kernel
@@ -176,6 +181,11 @@ class TorchScriptOps : public Kernel {
     deser.fresh = config_d.getDefault("deser_fresh", deser.fresh).asBool();
     deser.pad = config_d.getDefault("deser_pad", deser.pad).asInt();
     deser.seed = graph.seed;
+    torchscript_ops::SpreadSpec spread;
+    spread.methods =
+        config_d.getDefault("spread_methods", spread.methods).asInt();
+    spread.calls = config_d.getDefault("spread_calls", spread.calls).asInt();
+    spread.seed = graph.seed;
     return std::make_shared<TorchScriptOps>(
         std::move(specs),
         static_cast<int>(config_d.getDefault("nbuffers", 16).asInt()),
@@ -183,7 +193,8 @@ class TorchScriptOps : public Kernel {
         chase,
         config_d.getDefault("input", "torchscriptops").asString(),
         static_cast<uint64_t>(config_d.getDefault("interleave", 0).asInt()),
-        deser);
+        deser,
+        spread);
   }
 
  private:
@@ -194,6 +205,7 @@ class TorchScriptOps : public Kernel {
   std::string input_str_;
   uint64_t interleave_;
   torchscript_ops::DeserSpec deser_;
+  torchscript_ops::SpreadSpec spread_;
   std::shared_ptr<torchscript_ops::Program> program_;
   folly::ThreadLocalPtr<torchscript_ops::Frame> frames_;
 };
