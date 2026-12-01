@@ -47,18 +47,22 @@ class TorchScriptOps : public Kernel {
    * @param  $graph  Generated graph to run after the operators
    * @param  $chase  Pointer chase to run after the graph
    * @param  $input_str  A string labeling the program shared across fanouts
+   * @param  $interleave  0, or a seed to run the operators' calls in one
+   *                      shuffled straight-line sequence
    */
   explicit TorchScriptOps(
       std::vector<torchscript_ops::OpSpec> specs,
       int nbuffers,
       torchscript_ops::GraphSpec graph,
       torchscript_ops::ChaseSpec chase,
-      std::string input_str)
+      std::string input_str,
+      uint64_t interleave = 0)
       : specs_(std::move(specs)),
         nbuffers_(nbuffers),
         graph_(std::move(graph)),
         chase_(chase),
-        input_str_(std::move(input_str)) {}
+        input_str_(std::move(input_str)),
+        interleave_(interleave) {}
 
   std::string init(
       std::shared_ptr<AdSimHandleObjs> h_objs,
@@ -67,7 +71,7 @@ class TorchScriptOps : public Kernel {
     program_ = h_objs->get_shared_ptr_default<torchscript_ops::Program>(
         input_str_ + ".program", [&]() {
           return torchscript_ops::compileProgram(
-              specs_, nbuffers_, graph_, chase_);
+              specs_, nbuffers_, graph_, chase_, interleave_);
         });
     return folly::to<std::string>(
         "TorchScriptOps: ", input_str_, " ", program_->describe());
@@ -95,7 +99,9 @@ class TorchScriptOps : public Kernel {
    * the config
    *
    * "ops" lists the operators ("op", "rows", "cols", "aux", "reps"), with
-   * "nbuffers" copies of their inputs. "nops", "nruns", "nregs", "ninputs",
+   * "nbuffers" copies of their inputs; a nonzero "interleave" seed runs their
+   * calls in one shuffled straight-line sequence instead of a loop per
+   * operator. "nops", "nruns", "nregs", "ninputs",
    * "rows", "cols", "zipf_s", "cover", "templates", "seed", and "dtypes"
    * shape the generated graph, which runs if "nops" is positive.
    * "chase_len", "chase_lines", and "chase_width" shape the pointer chase,
@@ -154,7 +160,8 @@ class TorchScriptOps : public Kernel {
         static_cast<int>(config_d.getDefault("nbuffers", 16).asInt()),
         std::move(graph),
         chase,
-        config_d.getDefault("input", "torchscriptops").asString());
+        config_d.getDefault("input", "torchscriptops").asString(),
+        static_cast<uint64_t>(config_d.getDefault("interleave", 0).asInt()));
   }
 
  private:
@@ -163,6 +170,7 @@ class TorchScriptOps : public Kernel {
   torchscript_ops::GraphSpec graph_;
   torchscript_ops::ChaseSpec chase_;
   std::string input_str_;
+  uint64_t interleave_;
   std::shared_ptr<torchscript_ops::Program> program_;
   folly::ThreadLocalPtr<torchscript_ops::Frame> frames_;
 };

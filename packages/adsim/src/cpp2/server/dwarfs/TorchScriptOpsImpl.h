@@ -245,12 +245,17 @@ class Program {
  * @param  $nbuffers  Copies of every operator's inputs
  * @param  $graph  Generated graph to run after the operators
  * @param  $chase  Pointer chase to run after the graph
+ * @param  $interleave  0 to run each operator's reps in a loop, or a seed to
+ *                      run all calls as one straight-line sequence in a
+ *                      shuffled order, as a model's forward interleaves its
+ *                      operators
  */
 std::shared_ptr<Program> compileProgram(
     const std::vector<OpSpec>& specs,
     int nbuffers,
     const GraphSpec& graph,
-    const ChaseSpec& chase = {});
+    const ChaseSpec& chase = {},
+    uint64_t interleave = 0);
 
 /* Names of the op templates a generated graph draws from. */
 std::vector<std::string> templateNames();
