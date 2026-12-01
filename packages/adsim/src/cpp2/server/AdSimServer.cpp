@@ -21,8 +21,10 @@
 
 #include <cea/chips/adsim/cpp2/server/AdSimService.h>
 #include <cea/chips/adsim/cpp2/server/dwarfs/Dwarfs.h>
+#include <cea/chips/adsim/cpp2/server/dwarfs/HugeCodePages.h>
 #include <fizz/fizz-config.h>
 #include <fizz/server/FizzServerContext.h>
+#include <folly/String.h>
 #include <folly/init/Init.h>
 #include <folly/io/async/testing/TestSSLServer.h>
 #include <folly/json/json.h>
@@ -60,6 +62,12 @@ DEFINE_bool(
     use_stop_tls,
     false,
     "Use stop TLS mode (transition to plaintext) instead of full TLS encryption");
+DEFINE_bool(
+    huge_code_pages,
+    true,
+    "Back the server's executable code with 2 MB pages at startup (needs "
+    "Linux 6.1+ with CONFIG_READ_ONLY_THP_FOR_FS; otherwise the code stays on "
+    "base pages)");
 
 using apache::thrift::Cpp2Worker;
 using apache::thrift::DefaultThriftAcceptorFactory;
@@ -397,8 +405,25 @@ std::shared_ptr<ThriftServer> newServer(
   return server;
 }
 
+/* Back the server's executable code with 2 MB pages and log how much moved
+ */
+void back_code_with_huge_pages() {
+  const auto result =
+      facebook::cea::chips::adsim::huge_code_pages::collapseOwnCode();
+  LOG(INFO) << "Backed " << result.collapsed << " of " << result.chunks
+            << " 2 MB chunks of executable code with 2 MB pages";
+  if (0 != result.firstError) {
+    LOG(WARNING) << "Some executable code stays on base pages: "
+                 << folly::errnoStr(result.firstError);
+  }
+}
+
 int main(int argc, char** argv) {
   folly::Init init(&argc, &argv);
+
+  if (FLAGS_huge_code_pages) {
+    back_code_with_huge_pages();
+  }
 
   std::unique_ptr<AdSimServerConfig> server_config =
       read_config(FLAGS_config_file);
