@@ -17,6 +17,23 @@ export FBGEMM_STAGING_DIR="${ADSIM_PROJ_ROOT}/fbgemm-build"
 # PyTorch's C++ libraries built from source as static libraries (x86_64)
 export LIBTORCH_STATIC_DIR="${ADSIM_PROJ_ROOT}/libtorch-static"
 
+# A sample profile of adsim_server_torch serving adsim_inference_a at 700 QPS (perf branch records
+# converted by llvm-profgen), with which clang lays out libtorch's and the server's code
+# (-fprofile-sample-use). Set ADSIM_SAMPLE_PROFILE= to build without it.
+export ADSIM_SAMPLE_PROFILE="${ADSIM_SAMPLE_PROFILE-${ADSIM_PROJ_ROOT}/profiles/adsim_server_torch.prof.gz}"
+
+# Compiler flags for a build with the sample profile, or none without one or off x86_64, where the
+# profile was recorded: line tables and discriminators to match the profile to the code, and no
+# .text.hot/.text.unlikely sections.
+function sample_profile_flags() {
+    if [ -z "${ADSIM_SAMPLE_PROFILE}" ] || [ "$(uname -m)" != "x86_64" ]; then
+        return
+    fi
+    local prof="${ADSIM_PROJ_ROOT}/adsim_server_torch.prof"
+    gunzip -c "${ADSIM_SAMPLE_PROFILE}" > "${prof}"
+    echo "-gline-tables-only -fdebug-info-for-profiling -mllvm -profile-guided-section-prefix=false -fprofile-sample-use=${prof}"
+}
+
 function quiet_pushd() {
     command pushd "$@" > /dev/null || exit 1
 }
