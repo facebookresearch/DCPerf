@@ -224,6 +224,9 @@ else
 fi
 echo "Using torch: ${TORCH_ROOT}"
 
+PROFILE_FLAGS="$(sample_profile_flags)"
+echo "Sample profile flags: ${PROFILE_FLAGS:-none}"
+
 cmake \
      -DCMAKE_BUILD_TYPE=Release \
      -DCMAKE_C_COMPILER="${ADSIM_C_COMPILER}" \
@@ -234,7 +237,8 @@ cmake \
      -DFBGEMM_SRC_DIR="${FBGEMM_STAGING_DIR}/fbgemm" \
      -DFOLLY_MEMCPY_IS_MEMCPY=1 \
      -DFOLLY_DIR="${ADSIM_DEPS_DIR}/folly/folly" \
-     -DCMAKE_CXX_FLAGS="-I$(pwd)" \
+     -DCMAKE_C_FLAGS="${PROFILE_FLAGS}" \
+     -DCMAKE_CXX_FLAGS="-I$(pwd) ${PROFILE_FLAGS}" \
      -DADSIM_TORCHSCRIPT_OPS=ON \
      -DTORCH_ROOT="${TORCH_ROOT}" \
      "${TORCH_STATIC_ARGS[@]}" \
