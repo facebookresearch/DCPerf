@@ -286,6 +286,15 @@ if [ -f "$FOLLY_EXCEPTION_H" ] && ! grep -q "#include <cstring>" "$FOLLY_EXCEPTI
 fi
 
 build_dependency "folly" "https://github.com/facebook/folly.git" "${FOLLY_VERSION}"
+
+# folly moved TestSSLServer.h from io/async/test/ to io/async/testing/ after FOLLY_VERSION, and the AdSim server
+# includes the new path; forward it to the old one until FOLLY_VERSION has the move
+FOLLY_ASYNC_INCLUDE="${ADSIM_STAGING_DIR}/include/folly/io/async"
+if [ ! -f "${FOLLY_ASYNC_INCLUDE}/testing/TestSSLServer.h" ] && [ -f "${FOLLY_ASYNC_INCLUDE}/test/TestSSLServer.h" ]; then
+    mkdir -p "${FOLLY_ASYNC_INCLUDE}/testing"
+    echo '#include <folly/io/async/test/TestSSLServer.h>' > "${FOLLY_ASYNC_INCLUDE}/testing/TestSSLServer.h"
+fi
+
 build_dependency "fizz" "https://github.com/facebookincubator/fizz.git" "${FIZZ_VERSION}" "fizz"
 build_dependency "wangle" "https://github.com/facebook/wangle.git" "${WANGLE_VERSION}" "wangle"
 build_dependency "mvfst" "https://github.com/facebook/mvfst.git" "${MVFST_VERSION}"
