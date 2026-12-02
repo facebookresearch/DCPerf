@@ -25,6 +25,7 @@
 #include <folly/io/async/EventBase.h>
 
 #include "RpcDistRegistry.h"
+#include "MockClientPolicy.h"
 
 // The generated cpp2 client is exposed as a `using` alias
 // (`mock_services::MockServiceAsyncClient = apache::thrift::Client<...>`),
@@ -45,9 +46,8 @@ struct MockServicesConnectionOptions {
 
 /**
  * MockServicesClient — per-thread wrapper around the generated
- * MockServiceAsyncClient. Each LeafNodeRank worker thread owns one
- * instance, pinned to its own folly::EventBase (typically a thread from
- * the SREventBase pool — matches the production EventBase placement).
+ * MockServiceAsyncClient. Each LeafNodeRank worker owns a set of clients,
+ * each pinned to an EventBase from the shared SREventBase pool.
  *
  * Thread-safety: NOT thread-safe. Each instance is tied to one EventBase
  * and must only be used from that EventBase's thread (or via futures
@@ -107,16 +107,18 @@ class MockServicesClient {
     return evb_;
   }
 
+  static void dumpKeepaliveCounters();
+
  private:
-  // KeepaliveTimer (defined in .cc) fires a fire-and-forget getStatus()
-  // probe RPC every keepalive_interval_ms to keep the underlying Rocket
-  // channel + SREventBase warm. Forward declared here so the unique_ptr
-  // member doesn't pull AsyncTimeout into the header's public surface.
   class KeepaliveTimer;
+
+  folly::SemiFuture<std::string> dispatchByEnumImpl(
+      MethodIdx idx, const std::string& request, int32_t latency_us);
 
   folly::EventBase* evb_;
   std::unique_ptr<mock_services::MockServiceAsyncClient> client_;
   std::unique_ptr<KeepaliveTimer> keepalive_;
+  std::shared_ptr<IdleKeepalivePolicy> idle_keepalive_policy_;
 };
 
 /**

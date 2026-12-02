@@ -15,6 +15,8 @@
 #include "MockServicesClient.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <exception>
 #include <iostream>
@@ -27,6 +29,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <unistd.h>
 
 #include <folly/SocketAddress.h>
 #include <folly/io/async/AsyncSSLSocket.h>
@@ -107,25 +110,27 @@ double resolveZstdFraction() {
 // monotonic index. The index modulo 100 vs (frac * 100) gives a deterministic
 // per-instance decision: e.g. frac=0.5 -> every other client gets ZSTD.
 std::atomic<std::size_t> g_mock_client_idx{0};
+
+struct alignas(64) MockClientCounters {
+  std::atomic<uint64_t> real_rpcs{0};
+  std::atomic<uint64_t> keepalives{0};
+  std::atomic<uint64_t> recent_activity{0};
+  std::atomic<uint64_t> real_in_flight{0};
+  std::atomic<uint64_t> keepalive_in_flight{0};
+};
+
+std::array<MockClientCounters, 256> g_mock_client_counters;
+
+MockClientCounters& countersFor(folly::EventBase* evb) {
+  const auto address = reinterpret_cast<uintptr_t>(evb);
+  return g_mock_client_counters[
+      ((address >> 6) ^ (address >> 18)) % g_mock_client_counters.size()];
+}
 } // namespace
 
 namespace ranking {
 
-// KeepaliveTimer fires a fire-and-forget getStatus() RPC every
-// keepalive_interval_ms to keep the underlying Rocket channel warm.
-//
-// Why this exists: each leaf thread owns one MockServicesClient per
-// SREventBase. At low QPS most channels see no traffic for hundreds of ms
-// between request bursts, then pay re-arm + deep C-state wake costs on the
-// next RPC. Per-channel keepalive defeats this by ensuring every channel
-// sees traffic at least every keepalive_interval_ms.
-//
-// Thread-affinity: scheduled on the same EventBase as the parent
-// MockServicesClient, so the callback runs on the right thread to call
-// dispatchByEnum() (which is thread-affine). Drops the resulting
-// SemiFuture immediately (fire-and-forget); transport errors are
-// swallowed silently — keepalive failures should not propagate to the
-// application path.
+// Runs getStatus probes on the client EventBase.
 class MockServicesClient::KeepaliveTimer : public folly::AsyncTimeout {
  public:
   KeepaliveTimer(
@@ -141,24 +146,43 @@ class MockServicesClient::KeepaliveTimer : public folly::AsyncTimeout {
   }
 
   void timeoutExpired() noexcept override {
-    // Reschedule first so we don't drop the next tick if dispatch throws.
-    scheduleTimeout(interval_);
+    const auto policy = parent_->idle_keepalive_policy_;
+    const auto decision = policy->onTimer(IdleKeepalivePolicy::Clock::now());
+    scheduleTimeout(decision.delay);
+    if (!decision.send) {
+      auto& counters = countersFor(parent_->evb_);
+      switch (decision.reason) {
+        case IdleKeepalivePolicy::Reason::RecentActivity:
+          counters.recent_activity.fetch_add(1, std::memory_order_relaxed);
+          break;
+        case IdleKeepalivePolicy::Reason::RealRequest:
+          counters.real_in_flight.fetch_add(1, std::memory_order_relaxed);
+          break;
+        case IdleKeepalivePolicy::Reason::KeepalivePending:
+          counters.keepalive_in_flight.fetch_add(1, std::memory_order_relaxed);
+          break;
+        case IdleKeepalivePolicy::Reason::Idle:
+          break;
+      }
+      return;
+    }
 
-    // Fire-and-forget getStatus() with latency_us=0 (lightest possible
-    // server-side handler). The 4-byte response header is the wire-
-    // contract minimum. We don't await — the returned SemiFuture goes
-    // out of scope but the underlying RPC remains in flight on the
-    // channel until completion, achieving the warming effect.
     try {
       std::string probe(4, '\0');
       writeBigEndianResponseSize(probe.data(), 4);
+      countersFor(parent_->evb_).keepalives.fetch_add(
+          1, std::memory_order_relaxed);
       parent_->client_->semifuture_getStatus(probe, /*latency_us=*/0)
+          .deferEnsure([policy]() {
+            policy->keepaliveFinished(IdleKeepalivePolicy::Clock::now());
+          })
           .via(parent_->evb_)
           .thenValue([](std::string&&) {})
           .thenError(folly::tag_t<std::exception>{}, [](const std::exception&) {
             // Swallow transport errors silently. The next iter will retry.
           });
     } catch (...) {
+      policy->keepaliveFinished(IdleKeepalivePolicy::Clock::now());
       // Defensive — never let the timer callback propagate.
     }
   }
@@ -174,7 +198,11 @@ MockServicesClient::MockServicesClient(
     uint16_t port,
     std::chrono::milliseconds keepalive_interval,
     const MockServicesConnectionOptions& connection_options)
-    : evb_(evb) {
+    : evb_(evb),
+      idle_keepalive_policy_(keepalive_interval.count() > 0
+          ? std::make_shared<IdleKeepalivePolicy>(
+                keepalive_interval, IdleKeepalivePolicy::Clock::now())
+          : nullptr) {
   if (evb_ == nullptr) {
     throw std::invalid_argument(
         "MockServicesClient: EventBase must not be null");
@@ -373,6 +401,27 @@ folly::SemiFuture<std::string> MockServicesClient::dispatchByEnum(
     MethodIdx idx,
     const std::string& request,
     int32_t latency_us) {
+  countersFor(evb_).real_rpcs.fetch_add(1, std::memory_order_relaxed);
+  auto policy = idle_keepalive_policy_;
+  if (!policy) {
+    return dispatchByEnumImpl(idx, request, latency_us);
+  }
+  policy->requestStarted(IdleKeepalivePolicy::Clock::now());
+  try {
+    return dispatchByEnumImpl(idx, request, latency_us)
+        .deferEnsure([policy]() {
+          policy->requestFinished(IdleKeepalivePolicy::Clock::now());
+        });
+  } catch (...) {
+    policy->requestFinished(IdleKeepalivePolicy::Clock::now());
+    throw;
+  }
+}
+
+folly::SemiFuture<std::string> MockServicesClient::dispatchByEnumImpl(
+    MethodIdx idx,
+    const std::string& request,
+    int32_t latency_us) {
   // Compile-time switch over MethodIdx. Each case calls the named
   // generated semifuture_<method>() so Strobelight sees distinct
   // AsyncClient::send_<method> symbols — the whole reason we declared
@@ -427,6 +476,30 @@ folly::SemiFuture<std::string> MockServicesClient::dispatchByEnum(
   // Unreachable; defensive fallback.
   return folly::makeSemiFuture<std::string>(
       std::runtime_error("MockServicesClient::dispatchByEnum: invalid idx"));
+}
+
+void MockServicesClient::dumpKeepaliveCounters() {
+  uint64_t real = 0;
+  uint64_t pings = 0;
+  uint64_t recent = 0;
+  uint64_t busy = 0;
+  uint64_t pending = 0;
+  for (const auto& counters : g_mock_client_counters) {
+    real += counters.real_rpcs.load(std::memory_order_relaxed);
+    pings += counters.keepalives.load(std::memory_order_relaxed);
+    recent += counters.recent_activity.load(std::memory_order_relaxed);
+    busy += counters.real_in_flight.load(std::memory_order_relaxed);
+    pending += counters.keepalive_in_flight.load(std::memory_order_relaxed);
+  }
+  const auto timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+  std::ostringstream line;
+  line << "[mock_client_counters] timestamp_ms=" << timestamp
+       << " pid=" << getpid() << " real_rpcs=" << real
+       << " keepalives=" << pings << " postponed_recent=" << recent
+       << " skipped_busy=" << busy << " skipped_pending_ping=" << pending
+       << "\n";
+  std::cerr << line.str();
 }
 
 } // namespace ranking
