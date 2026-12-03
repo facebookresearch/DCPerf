@@ -772,7 +772,9 @@ def run_server(args):
                 )
             else:
                 try:
-                    parser.validate_server_metrics(res, returncode, args.test_time)
+                    warnings = parser.validate_server_metrics(
+                        res, returncode, args.test_time
+                    )
                 except ValueError as error:
                     recorder.record_failure(
                         benchmark="tao_bench",
@@ -786,6 +788,8 @@ def run_server(args):
                     )
                     print(f"ERROR: Invalid result for server {i}: {error}")
                 else:
+                    for warning in warnings:
+                        print(f"WARNING: Server {i}: {warning}")
                     results.append(res)
                     print(f"Server {i}: Successfully parsed and added to results")
     if len(results) != args.num_servers:
