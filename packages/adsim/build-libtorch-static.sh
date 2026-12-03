@@ -31,13 +31,14 @@ wget -nv --tries=5 -O "${tarball}" \
 echo "${PYTORCH_SRC_SHA256}  ${tarball}" | sha256sum -c -
 tar -xzf "${tarball}"
 
-# Python for PyTorch's code generators, with MKL's static libraries and headers
+# Python for PyTorch's code generators, with MKL's static libraries and headers, and Ninja
 "${FBGEMM_STAGING_DIR}/miniconda/envs/fbgemm_build_oss_env/bin/python" -m venv venv
-venv/bin/pip install pyyaml typing_extensions setuptools packaging \
+venv/bin/pip install pyyaml typing_extensions setuptools packaging ninja \
   "mkl-static==${MKL_VERSION}" "mkl-include==${MKL_VERSION}"
 
 CMAKE_PREFIX_PATH="${LIBTORCH_STATIC_DIR}/venv" PYTORCH_BUILD_VERSION="${PYTORCH_VERSION}" \
   PYTORCH_BUILD_NUMBER=1 cmake -S "pytorch-v${PYTORCH_VERSION}" -B build -G Ninja \
+  -DCMAKE_MAKE_PROGRAM="${LIBTORCH_STATIC_DIR}/venv/bin/ninja" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX="${LIBTORCH_STATIC_DIR}/install" \
   -DCMAKE_C_COMPILER="${ADSIM_C_COMPILER}" -DCMAKE_CXX_COMPILER="${ADSIM_CXX_COMPILER}" \
