@@ -201,15 +201,6 @@ struct ThreadData {
   // --rpc_dist_path is set; empty otherwise (in which case the legacy
   // folly::futures::sleep path is used).
   //
-  // mock_clients holds one MockServicesClient per SREventBase in the
-  // pool; each MockServiceAsyncClient is pinned to one folly::EventBase
-  // (see MockServicesClient.h), so to fan an outbound RPC across all
-  // EBs we need one client per EB. issueOutboundFanout round-robins
-  // across these via next_mock_client_idx. This addresses the
-  // single-channel serialization where the prior single-client-per-
-  // dispatcher design funneled all outbound RPCs through one Rocket
-  // channel on one EB, producing dispatch_per_rpc ≫ mock_handler_actual
-  // even with folly::window(K=16) bounding per-fanout concurrency.
   // registry and silesia are shared (read-only after load) — held here
   // as raw pointers to globals to avoid shared_ptr churn on the
   // request path.
@@ -2520,6 +2511,7 @@ int main(int argc, char** argv) {
       g_fanout_total_us.dump("fanout_total");
       g_dispatch_us.dump("dispatch_per_rpc");
       g_sampled_lat_us.dump("sampled_latency_us");
+      ranking::MockServicesClient::dumpKeepaliveCounters();
     }
   });
   debug_dump_thread.detach();
