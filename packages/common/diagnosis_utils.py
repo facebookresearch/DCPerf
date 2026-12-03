@@ -476,14 +476,10 @@ def check_port_available(
     root_dir: Optional[str] = None,
 ) -> bool:
     """
-    Check if a port is available by attempting to bind to it.
-    Raises SystemExit with helpful error message if port is not available.
+    Check whether a new listener can bind the port with ``SO_REUSEADDR``.
 
-    This approach handles both active processes and ports in TIME_WAIT/CLOSE_WAIT states
-    that won't show up in lsof.
-
-    NOTE: We do NOT use SO_REUSEADDR here because we want a strict check.
-    If the port is in use by any process or in TIME_WAIT state, we should fail.
+    A port whose only sockets are in ``TIME_WAIT`` is available; a port with an
+    active listener is not.
 
     Args:
         port: Port number to check
@@ -496,7 +492,7 @@ def check_port_available(
     """
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as test_socket:
-            # DO NOT set SO_REUSEADDR - we want strict port availability check
+            test_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             test_socket.bind((interface, port))
         print(f"Port {port} is available")
         return True
@@ -515,12 +511,11 @@ def check_port_available(
 ERROR: Port {port} is not available
 ================================================================================
 
-Port {port} is already in use (either by another process or in TIME_WAIT/CLOSE_WAIT state)
+Port {port} cannot be bound by a new listener.
 
 SOLUTIONS:
-  1. Kill the process using the port: lsof -i :{port} && kill -9 <PID>
-  2. Choose a different port: Check job options available for setting port number
-  3. Wait 60-120 seconds for TIME_WAIT to clear: netstat -an | grep {port}
+  1. Stop the process listening on the port: lsof -i :{port} && kill <PID>
+  2. Choose a different port using the job's port-number option
 
 ================================================================================
 """

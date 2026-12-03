@@ -817,10 +817,10 @@ def zen5_frontend_bound_by_latency_pct(grouped_df):
 def zen5_frontend_bound_by_bandwidth_pct(
     frontend_bound_metrics, frontend_bound_by_latency_metrics
 ):
-    frontend_bound_pct_series = frontend_bound_metrics["Frontend Bound %"]
-    frontend_bound_by_latency_pct_series = frontend_bound_by_latency_metrics[
-        "Frontend Bound by Latency %"
-    ]
+    if frontend_bound_metrics is None or frontend_bound_by_latency_metrics is None:
+        return None
+    frontend_bound_pct_series = frontend_bound_metrics["series"]
+    frontend_bound_by_latency_pct_series = frontend_bound_by_latency_metrics["series"]
     frontend_bound_by_bandwidth_pct_series = (
         frontend_bound_pct_series - frontend_bound_by_latency_pct_series
     )
@@ -888,10 +888,10 @@ def zen5_backend_bound_by_memory_pct(grouped_df):
 def zen5_backend_bound_by_cpu_pct(
     backend_bound_metrics, backend_bound_by_memory_metrics
 ):
-    backend_bound_pct_series = backend_bound_metrics["Backend Bound %"]
-    backend_bound_by_memory_pct_series = backend_bound_by_memory_metrics[
-        "Backend Bound by Memory %"
-    ]
+    if backend_bound_metrics is None or backend_bound_by_memory_metrics is None:
+        return None
+    backend_bound_pct_series = backend_bound_metrics["series"]
+    backend_bound_by_memory_pct_series = backend_bound_by_memory_metrics["series"]
     backend_bound_by_cpu_pct_series = (
         backend_bound_pct_series - backend_bound_by_memory_pct_series
     )
