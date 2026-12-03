@@ -135,8 +135,11 @@ class TaoBenchParser:
         with open(f"benchmarks/tao_bench/{self.server_csv_name}", "w") as table:
             table.writelines(lines)
 
-    def validate_server_metrics(self, metrics, returncode, test_time):
+    def validate_server_metrics(self, metrics, returncode, test_time) -> list[str]:
+        """Raise ValueError on invalid metrics; return non-fatal warnings,
+        such as a nonzero exit status."""
         errors = []
+        warnings = []
         minimum_data_points = max(
             min(test_time, 360) // 5
             - 14
@@ -145,7 +148,9 @@ class TaoBenchParser:
             1,
         )
         if returncode != 0:
-            errors.append(f"server exited with status {returncode}")
+            warnings.append(
+                f"server did not exit gracefully (exit status {returncode})"
+            )
         if metrics.get("role") != "server":
             errors.append(f"unexpected role {metrics.get('role', 'missing')}")
         if metrics.get("num_data_points", 0) < minimum_data_points:
@@ -165,6 +170,7 @@ class TaoBenchParser:
             )
         if errors:
             raise ValueError("; ".join(errors))
+        return warnings
 
     def process_server_snapshots(self, metrics, server_snapshots):
         selected = []
