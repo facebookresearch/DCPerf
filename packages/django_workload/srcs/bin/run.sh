@@ -268,7 +268,7 @@ Proxy shell script to executes django-workload benchmark
     -r          role (clientserver, client, server or db, default is clientserver)
     -h          display this help and exit
 For role "server", "clientserver":
-    -w          number of server workers, 0 = use the default (default NPROC)
+    -w          number of server workers (default: auto; pass 0 for auto)
     -c          ip address of the cassandra server (required)
     --interpreter
                 python interpreter to use (cpython or cinder, default is cpython)
@@ -291,7 +291,7 @@ For role "server", "clientserver":
     -S          skip the database setup and use the snapshot stored in the Cassandra data directory (default disabled)
 
 For role "client", "clientserver":
-    -x          number of client workers (default 1.2*NPROC)
+    -x          number of client workers (default: auto; pass 0 for auto)
     -i          number of iterations (default 7)
     -p          run each iteration of benchmark for fixed repetitions rather
                 than certain amount of time. If this is set to a positive
@@ -309,8 +309,10 @@ For role "db":
                 (default: unset, i.e. use conf/jvm.options unchanged)
     -b          ip address that cassandra will bind to (default to the first IP from "hostname -i": $(hostname -i))
     --thrift-server-workers
-                number of thrift server workers (default: nproc; pass 0 for auto)
+                number of thrift server workers (default: auto; pass 0 for auto)
 
+Auto workers: max(1, min(nproc, floor(MemAvailable in GiB))), sampled before
+starting services. Positive worker counts override automatic sizing.
 
 EOF
 }
@@ -323,13 +325,22 @@ collect_perf_record() {
     perf record -a -g -- sleep 5 >> /tmp/perf-record.log 2>&1
 }
 
+default_worker_count() {
+  awk -v cpus="$(nproc)" '
+    $1 == "MemAvailable:" {
+      workers = int($2 / 1048576)
+      if (workers > cpus) workers = cpus
+      if (workers < 1) workers = 1
+      print workers
+      found = 1
+      exit
+    }
+    END { if (!found) exit 1 }
+  ' /proc/meminfo
+}
+
 run_benchmark() {
-  core_factor=1.0
   local _num_workers=$1
-  if [ "$_num_workers" -le 0 ] || [ -z "$_num_workers" ]; then
-    _num_workers=$(echo "scale=2; $(nproc)*$core_factor" | bc) # this do decimal times
-    _num_workers=$(echo "$_num_workers" | awk '{printf("%d\n",$1 + 0.5)}') # round to integer
-  fi
   local _duration="$2"
   local _siege_logs_path="$3"
   local _urls_path="$4"
@@ -486,17 +497,10 @@ take_snapshot(){
 }
 
 start_thrift_servers() {
-  num_thrift_servers="$1"
   # Start Thrift RPC server with load balancer
   echo "Starting Thrift RPC server with load balancer..."
   export FBTHRIFT_PREFIX="${SCRIPT_ROOT}/../proxygen/proxygen/_build/deps"
-  if [ "$num_thrift_servers" -gt 0 ]; then
-    export NUM_SERVERS="$num_thrift_servers"
-  else
-    # 0 (or unset) means auto: one thrift server worker per logical CPU.
-    NUM_SERVERS="$(nproc)"
-    export NUM_SERVERS
-  fi
+  export NUM_SERVERS="$1"
   cd "${SCRIPT_ROOT}/../django-workload/django-workload/django_workload/thrift" || exit 1
   bash manage_servers.sh start --with-haproxy
 
@@ -844,7 +848,7 @@ start_clientserver() {
 
 main() {
   local num_server_workers
-  num_server_workers="$(nproc)"
+  num_server_workers="0"
 
   local num_client_workers
   num_client_workers="0"
@@ -907,8 +911,6 @@ main() {
   stats_port=8001
 
   local thrift_server_workers
-  # 0 = auto: start one thrift server worker per logical CPU (nproc), resolved
-  # in start_thrift_servers(). Override with --thrift-server-workers N.
   thrift_server_workers=0
 
   local cassandra_heap
@@ -1020,11 +1022,7 @@ main() {
   while getopts 'w:x:y:i:p:d:l:s:r:c:z:b:L:t:ST:h' OPTION "${@}"; do
     case "$OPTION" in
       w)
-        # 0 keeps the nproc default, so a job can request the core-scaled
-        # value and still expose -w for overriding.
-        if [ "${OPTARG}" != "0" ]; then
-          num_server_workers="${OPTARG}"
-        fi
+        num_server_workers="${OPTARG}"
         ;;
       x)
         num_client_workers="${OPTARG}"
@@ -1105,6 +1103,21 @@ main() {
     esac
   done
   shift "$((OPTIND - 1))"
+
+  local auto_workers
+  auto_workers="$(default_worker_count)" || {
+    echo "Cannot determine MemAvailable for automatic worker sizing" >&2
+    exit 1
+  }
+  if [ "$num_server_workers" -eq 0 ]; then
+    num_server_workers="$auto_workers"
+  fi
+  if [ "$num_client_workers" -le 0 ]; then
+    num_client_workers="$auto_workers"
+  fi
+  if [ "$thrift_server_workers" -le 0 ]; then
+    thrift_server_workers="$auto_workers"
+  fi
 
   if [ "${worker_transport}" != "unix" ] && [ "${worker_transport}" != "tcp" ]; then
     echo "Invalid --worker-transport '${worker_transport}', expected 'unix' or 'tcp'"
@@ -1189,4 +1202,6 @@ main() {
   exit 0
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi
