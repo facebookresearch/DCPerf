@@ -41,7 +41,8 @@ In addition, we require a series of ports to be available:
 * Cassandra DB node:
   * Cassandra CQL port: 9042
   * Thrift RPC load balancer port: 9090
-  * Thrift backend server ports: `[9091, 9091 + nproc - 1]` (number of ports required configurable via `--thrift-server-workers`)
+  * Thrift backend server ports: `[9091, 9091 + thrift_server_workers - 1]`,
+    using the resolved worker count (see [Worker sizing](#worker-sizing)).
 * Clientserver node:
   * Main HTTP server port: 8000
   * Load balancer stats port: 8001 (configurable via `-T`)
@@ -81,7 +82,8 @@ If you would like Cassandra DB to bind a custom address, please use the followin
 This is useful when the output of `hostname -i` does not return a reachable IP address or is not the
 address you would like to use. Please see more details in [Troubleshooting](#troubleshooting).
 
-You can also configure the number of Thrift server workers, which defaults to the number of logical cores:
+Thrift server workers default to [automatic memory-aware sizing](#worker-sizing)
+on the DB host. To override the automatic count:
 
 ```
 ./benchpress_cli.py run django_workload_default -r db -i '{"thrift_server_workers": 16}'
@@ -102,6 +104,34 @@ To run the server, client and database on the same benchmarking machine:
 ```
 ./benchpress_cli.py run django_workload_default -r standalone
 ```
+
+### Worker sizing
+
+By default, `run.sh` sizes HTTP server workers, client concurrency and Thrift
+server workers with:
+
+```text
+max(1, min(nproc, floor(MemAvailable in GiB)))
+```
+
+`nproc` is the number of CPUs available to the process. `MemAvailable` comes
+from `/proc/meminfo`, converted to GiB by dividing its kB value by 1,048,576.
+The runner samples available memory once, before starting services, and uses
+the resulting count for each automatic worker setting on that host. For
+example, 72 available CPUs and 51.9 GiB of available memory select 51 workers.
+
+In a two-host configuration, the benchmarking host sizes its HTTP workers and
+client concurrency from its own available memory; the DB host independently
+sizes its Thrift workers. In standalone mode, all three settings use the same
+snapshot and count.
+
+A worker setting of `0` selects automatic sizing. Positive explicit counts
+override both the memory and CPU caps. For direct `run.sh` use, set `-w` for
+HTTP server workers, `-x` for client concurrency and `--thrift-server-workers`
+for Thrift workers. With Benchpress, `django_workload_custom` exposes
+`server_workers` and `client_workers`, `django_workload_mini` exposes
+`server_workers`, and the `db` and `standalone` roles of
+`django_workload_default` expose `thrift_server_workers`.
 
 ### Selecting Python Interpreter
 
@@ -225,9 +255,9 @@ In this example, the score is 1668.64 / 958 = 1.742.
 
 #### Use less memory
 
-Run fewer uWSGI workers with `server_workers` (`-w` for `run.sh`). Each worker
-takes about 0.57 GB; the default, 0, starts one per usable core. With 2 workers,
-the job uses about 3.8 GB:
+Run fewer uWSGI workers with `server_workers` (`-w` for `run.sh`). The default,
+`0`, uses [automatic memory-aware sizing](#worker-sizing). Each worker takes
+about 0.57 GB; with 2 workers, the job uses about 3.8 GB:
 
 ```
 ./benchpress_cli.py run django_workload_mini -r standalone -i '{"server_workers": "2"}'
@@ -254,11 +284,13 @@ For `django_workload_default`:
   * `use_jit` \- If this is set to a positive number, enables Cinder JIT.
     Defaults to 1 for `django_workload_default` on x86 and ARM.
   * `base_port` \- Starting port that the HTTP server workers will listen to.
-    The range of `[base_port, base_port + nproc)` must be available. Defaults to 16668.
+    In TCP worker mode, the range of `[base_port, base_port + server_workers)`
+    must be available, using the resolved worker count. Defaults to 16668.
   * `stats_port` \- Load balancer stats port. Defaults to 8001.
 * Role `db`:
   * `bind_ip` \- IP address that Cassandra will bind to. Defaults to the first IP from `hostname -i`.
-  * `thrift_server_workers` \- Number of Thrift RPC server workers. Defaults to min(nproc, 32).
+  * `thrift_server_workers` \- Number of Thrift RPC server workers. Defaults to `0`
+    for [automatic memory-aware sizing](#worker-sizing) on the DB host.
 * Role `standalone`:
   * Same as role `clientserver` except not having `db_addr`
   * Also includes `thrift_server_workers` from role `db`
@@ -268,19 +300,21 @@ For `django_workload_default`:
 For `django_workload_custom`:
 
 * Role `clientserver`, there are these extra parameters:
-  * `server_workers` \- number of server workers, required.
-  * `client_workers` \- number of client workers, required
+  * `server_workers` \- Number of server workers, required. Use `0` for automatic sizing.
+  * `client_workers` \- Client concurrency, required. Use `0` for automatic sizing.
 
 ### Command Line Options (run.sh)
 
-When running the benchmark directly via `run.sh`, the following long options are available:
+When running the benchmark directly via `run.sh`, the following options are available:
 
 | Option | Description | Default |
 |--------|-------------|---------|
 | `--interpreter` | Python interpreter (`cpython` or `cinder`) | `cpython` |
 | `--use-async` | Enable async mode with load balancing (0 or 1) | `1` |
 | `--base-port` | Base port for HTTP server workers | `16668` |
-| `--thrift-server-workers` | Number of Thrift server workers | `min(nproc, 32)` |
+| `-w` | Number of HTTP server workers | `0` (automatic memory-aware sizing) |
+| `-x` | Client concurrency | `0` (automatic memory-aware sizing) |
+| `--thrift-server-workers` | Number of Thrift server workers | `0` (automatic memory-aware sizing) |
 | `--use-jit` | Enable Cinder JIT (positive number to enable) | `0` |
 | `--skip-datagen` | Skip data generation (1 to skip) | `0` |
 | `--warmup-duration` | Real workload warmup before measured iterations | disabled |
@@ -446,8 +480,9 @@ If you do not wish to change the number of iterations, then run the following:
 
 If you encounter issues with the Thrift RPC servers:
 
-1. **Thrift servers not starting**: Check if ports 9090-9122 are available. You can
-   adjust the number of workers with `thrift_server_workers` parameter.
+1. **Thrift servers not starting**: Check if port 9090 and the backend range
+   `[9091, 9091 + thrift_server_workers - 1]` are available, using the resolved
+   worker count. You can adjust the number of workers with `thrift_server_workers`.
 
 2. **HAProxy load balancer issues**: Check the HAProxy configuration and logs in
    the thrift directory.
