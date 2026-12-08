@@ -521,7 +521,8 @@ running the benchmarks. What's discussed in this section is an overview of Bench
 `install` and `run` commands.
 
 * [TaoBench](packages/tao_bench/README.md)
-* [Feedsim](packages/feedsim/README.md).
+* [FeedSim](packages/feedsim/README.md): use `feedsim_dlrm` for the recommended
+  workload with automatic NUMA-local instance sizing.
 * [Mediawiki](packages/mediawiki/README.md).
 * [DjangoWorkload](packages/django_workload//README.md).
 * [SparkBench](packages/spark_standalone/README.md).

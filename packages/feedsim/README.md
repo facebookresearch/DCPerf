@@ -11,8 +11,8 @@ in production recommendation systems. It searches for the maximum QPS the
 system can sustain while keeping p95 latency ≤ **700 ms**. Though it's possible
 that on some platforms the CPU gets saturated before latency hitting the SLA.
 
-The current recommended job is **`feedsim_dlrm`** (v2). It runs a
-single-instance aggregator with real DLRM inference, out-of-process
+The current recommended job is **`feedsim_dlrm`** (v2). It automatically sizes
+NUMA-local aggregator instances with real DLRM inference, out-of-process
 `mock_services` RPC fanout over TLS + ZSTD, feature extraction and story
 processors modules. Data used in the request flow is backed by the Silesia corpus
 to ensure representative in compressibility. Because we replaced the fixed 200ms
@@ -52,10 +52,10 @@ taskset -c 0-15 ./benchpress_cli.py install feedsim_dlrm
 ./benchpress_cli.py run feedsim_dlrm
 ```
 
-Unlike FeedSim v1 which spawns a new FeedSim instance per 100 CPU cores,
-`feedsim_dlrm` is pinned to **one FeedSim instance per host** because the
-redesigned threading model in FeedSim v2 has overcome the scalability issue
-on ultra-high-core-count CPUs and ARM CPUs.
+`feedsim_dlrm` and `feedsim_autoscale_dlrm` use the same automatic sizing:
+`ceil(node_physical_cores / 128)` instances on each CPU-bearing NUMA node.
+Every available CPU NUMA node has at least one independent instance. See
+[Multi-instance sizing](#multi-instance-sizing) for placement and overrides.
 
 The runner searches for the QPS that keeps 95th-percentile end-to-end
 latency at or below **700 ms**. When it converges it runs a final 5-minute
@@ -81,12 +81,11 @@ details on when and how to tune this.
 ### Result report
 
 After the run finishes, benchpress prints a JSON result. Example from a
-176-core x86 host (256 GB RAM):
+176-logical-CPU (88-physical-core) x86 host (256 GB RAM):
 
 ```json
 {
   "benchmark_args": [
-    "-n 1",
     "--depth=1"
   ],
   "benchmark_name": "feedsim_dlrm",
@@ -235,29 +234,60 @@ Example — sweep low-load points to inspect the p95 cliff at cold-channel:
 ./benchpress_cli.py run feedsim_dlrm -i '{"extra_args": "-q 5,20,50,100,150"}'
 ```
 
-### Multi-instance (max throughput)
+### Multi-instance sizing
 
-If you encounter insufficient scalability / low CPU utilization problem on some
-new hardware platform in the future, or you want to test multi NUMA-node systems,
-you can try the multi-instance option in Feedsim V2. There are two ways to launch
-multiple instances:
+The recommended `feedsim_dlrm` job and `feedsim_autoscale_dlrm` both use
+`run-feedsim-multi.sh` without an instance-count override. The total instance
+count is the sum of `ceil(node_physical_cores / 128)` across CPU-bearing NUMA
+nodes. Rounding happens separately within each node:
 
-1. Specify `num_instances` parameter when running the `feedsim_dlrm` job. For example,
-`./benchpress_cli.py run feedsim_dlrm -i '{"num_instances": 2}'` will launch 2 sets of
-feedsim server, driver and mock_services instances.
+| Available physical cores per CPU NUMA node | Total instances |
+|---|---|
+| One node with 128 cores | 1 |
+| One node with 129 cores | 2 |
+| Two nodes with 64 cores each | 2 |
+| Two nodes with 124 cores each | 2 |
+| One node with 129 cores and one with 64 cores | 3 |
 
-2. Use the `feedsim_autoscale_dlrm` job. This autoscale job will spawn
-`ceil(physical_cores / 50)` FeedSim instances. The physical-core count is derived
-from `nproc` and halved when SMT is active. Each instance is pinned to its own CPU
-range via `taskset`, with one driver and one `mock_services` process per instance
-(also `taskset`-isolated). For example:
+Only cores in the runner's available CPU affinity count. SMT siblings stay in
+the same instance and count as one physical core; memory-only nodes add no
+instances. Each automatic instance receives at most 128 physical cores from
+one CPU NUMA node, with its own server, driver and `mock_services` process.
+Every instance is pinned to its assigned CPUs. When both the instance count and
+CPU NUMA node count exceed one, the runner also uses `numactl` to bind memory to
+the node(s) local to those CPUs. Single-instance and single-CPU-node runs use
+`taskset` and inherit the caller's memory policy. If `numactl` is unavailable,
+the runner falls back to `taskset` with a warning.
+
+Pass `--no-bind-memory` to retain CPU pinning without restricting memory nodes:
+
 ```
-./benchpress_cli.py run feedsim_autoscale_dlrm
+./benchpress_cli.py run feedsim_dlrm -i '{"extra_args": "--no-bind-memory"}'
 ```
 
-In multi-instance mode, the overall QPS is the sum across all instances. and the
-average latency will be the average of p95 latency values observed across all
-instances.
+This preserves the inherited memory policy, including interleaving configured
+by the caller across CPU and CXL memory-only nodes. It does not enable
+interleaving itself. The option applies to both FeedSim and `mock_services`.
+
+For an explicit total instance count, use `feedsim_dlrm_custom`:
+
+```
+./benchpress_cli.py run feedsim_dlrm_custom -i '{"num_instances": 2}'
+```
+
+When running `run-feedsim-multi.sh` directly, omit `-n` or use `-n 0` for
+automatic sizing, use `-n -1` for exactly one instance per CPU NUMA node, or
+use a positive `-n` to override the total count. Positive overrides can span
+CPU NUMA nodes; when memory binding is enabled, it uses the nodes local to the
+assigned CPUs.
+The standard jobs also accept runner flags through `extra_args`, for example:
+
+```
+./benchpress_cli.py run feedsim_dlrm -i '{"extra_args": "-n -1"}'
+```
+
+Overall QPS is the sum across instances. `average_latency_msec` is the average
+of their p95 latencies; inspect each instance's p95 when evaluating the SLA.
 
 ### Driver depth (fixing CPU/latency under-utilization)
 
@@ -296,11 +326,12 @@ adaptive search raises from; to pin an exact fixed depth, also set the
 
 ### Customized runs — `feedsim_dlrm_custom`
 
-`feedsim_dlrm` and `feedsim_autoscale_dlrm` intentionally expose only a couple
-of knobs (`num_instances`, `depth`); the rest of the calibrated recipe is baked
-into the `run.sh` / `LeafNodeRank` defaults so that standard runs are directly
+`feedsim_dlrm` and `feedsim_autoscale_dlrm` expose driver depth, mock-connection
+retry settings and `extra_args`; instance sizing is automatic. The rest of the
+calibrated recipe is baked into the `run.sh` / `LeafNodeRank` defaults so that
+standard runs are directly
 comparable across platforms. For parameter sweeps and one-off experiments,
-`feedsim_dlrm_custom` runs the *same* workload with identical defaults but
+`feedsim_dlrm_custom` runs the same workload, defaults to one instance and
 surfaces every calibrated parameter as an explicit var you can override with
 `-i` — no need to edit `run.sh`:
 
@@ -322,13 +353,13 @@ research purposes.
 
 These parameters are **baked into the `run.sh` / `LeafNodeRank` defaults**, so
 `feedsim_dlrm` and `feedsim_autoscale_dlrm` no longer accept them via `-i`
-(those jobs expose only `num_instances`, `depth`, and `extra_args`). To
-override any of them, use the [`feedsim_dlrm_custom`](#customized-runs--feedsim_dlrm_custom)
+(those jobs expose driver depth, mock-connection retry settings and `extra_args`).
+To override any of them, use the [`feedsim_dlrm_custom`](#customized-runs--feedsim_dlrm_custom)
 job, where each is exposed as a var:
 
 | Var | Purpose | Default |
 |---|---|---|
-| `num_instances` | Number of FeedSim instances to run in parallel. `1` for `feedsim_dlrm`; `feedsim_autoscale_dlrm` autoscales to `ceil(physical_cores / 50)`. | `1` |
+| `num_instances` | Total instance count for `feedsim_dlrm_custom`: positive for an explicit count, `0` for automatic sizing, `-1` for one per CPU NUMA node. The standard jobs use automatic sizing. | `1` |
 | `sla_p95_ms` | SLA target in ms. The runner searches for the highest QPS keeping p95 ≤ this. | `700` |
 | `depth` | Driver pipeline depth (max outstanding requests per connection; total in-flight = `driver_threads × connections × depth`). Raise (e.g. `2`) when the final phase saturates neither CPU nor latency — often needed on high-perf ARM. See [Driver depth](#driver-depth-fixing-cpulatency-under-utilization). | `1` |
 | `async_io` | Async (non-blocking) I/O mode; eliminates thread starvation on high-core CPUs. Set `0` to disable. | `1` |
