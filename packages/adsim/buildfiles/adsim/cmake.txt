@@ -212,8 +212,8 @@ echo "Verifying symlink:"
 ls -la cea/chips/
 ls -la cea/chips/adsim/cpp2/server/dwarfs/ | head -5
 
-# Link the static libtorch that build-libtorch-static.sh builds on x86_64, else the torch
-# package in the FBGEMM build environment
+# Link the static libtorch that build-libtorch-static.sh builds, else the torch package in the
+# FBGEMM build environment
 if [ -f "${LIBTORCH_STATIC_DIR}/install/lib/libtorch_cpu.a" ]; then
     TORCH_ROOT="${LIBTORCH_STATIC_DIR}/install"
     TORCH_STATIC_ARGS=(-DADSIM_STATIC_TORCH=ON "-DTORCH_STATIC_LIB_DIR=${TORCH_ROOT}/lib")

@@ -14,7 +14,7 @@ export ADSIM_STAGING_DIR="${ADSIM_PROJ_ROOT}/staging"
 # The reason of having a separate staging dir for FBGEMM
 # is that it uses an older version of glog and googletest
 export FBGEMM_STAGING_DIR="${ADSIM_PROJ_ROOT}/fbgemm-build"
-# PyTorch's C++ libraries built from source as static libraries (x86_64)
+# PyTorch's C++ libraries built from source as static libraries
 export LIBTORCH_STATIC_DIR="${ADSIM_PROJ_ROOT}/libtorch-static"
 
 # A sample profile of adsim_server_torch serving adsim_inference_a at 700 QPS (perf branch records

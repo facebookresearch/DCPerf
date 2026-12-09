@@ -85,9 +85,7 @@ build_adsim() {
   # Execute dependency build followed by main AdSim compilation
   pushd "${BUILD_DIR}" || exit
   ./build-deps.sh    # Build C++ libraries and FBGEMM
-  if [ "$(uname -m)" = "x86_64" ]; then
-    ./build-libtorch-static.sh  # Build PyTorch's C++ libraries as static libraries
-  fi
+  ./build-libtorch-static.sh  # Build PyTorch's C++ libraries as static libraries
   ./build-adsim.sh   # Build AdSim server with compression benchmarks
 }
 
