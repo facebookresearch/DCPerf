@@ -6,7 +6,7 @@
 
 import os
 from argparse import _HelpAction, ArgumentParser
-from typing import List, Sequence, Tuple
+from typing import Iterable, List, Sequence, Tuple
 
 MAX_CLIENT_CONN = 32768
 MEM_USAGE_FACTOR = 0.75  # to prevent OOM
@@ -47,6 +47,36 @@ def sanitize_clients_per_thread(val=380):
     ncores = len(os.sched_getaffinity(0))
     max_clients_per_thread = MAX_CLIENT_CONN // ncores
     return min(val, max_clients_per_thread)
+
+
+def get_affinitize_nic_path() -> str:
+    default_path = "/usr/local/bin/affinitize_nic"
+    if os.path.exists(default_path):
+        return default_path
+    benchpress_root = os.path.dirname(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    )
+    return os.path.join(
+        benchpress_root, "benchmarks", "tao_bench", "affinitize", "affinitize_nic.py"
+    )
+
+
+def expand_cpu_list(cpu_list_str: str) -> List[int]:
+    """Expand a CPU list such as "0-35,248-283" into individual CPU numbers."""
+    cores = []
+    for part in cpu_list_str.split(","):
+        if "-" in part:
+            start, end = part.split("-", 1)
+            cores.extend(range(int(start), int(end) + 1))
+        else:
+            cores.append(int(part))
+    return cores
+
+
+def evenly_spaced_cpus(cpus: Iterable[int], count: int) -> List[int]:
+    """Pick `count` CPUs spaced evenly over the sorted `cpus`."""
+    ordered = sorted(cpus)
+    return [ordered[i * len(ordered) // count] for i in range(count)]
 
 
 def find_long_option_string(option_strings: Sequence[str]) -> str:
@@ -126,8 +156,15 @@ def add_common_server_args(server_parser: ArgumentParser) -> List[Tuple[str, str
         "--affinitize-iolocal-cores",
         type=int,
         default=0,
-        help="set to non-zero to affinitize NIC channels to CPU cores "
-        + "that are local to the IO die (IOD)",
+        help="set to non-zero to pin NIC IRQs to one CPU per channel from the "
+        + "NUMA node local to the NIC, split evenly across its L3 groups and "
+        + "spaced evenly over the cores and SMT threads within each group",
+    )
+    server_parser.add_argument(
+        "--irq-spread-all-cpus",
+        type=int,
+        default=0,
+        help="set to non-zero to pin NIC IRQs to CPUs spaced evenly over all CPUs",
     )
     server_parser.add_argument(
         "--stats-interval",

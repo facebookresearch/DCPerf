@@ -26,6 +26,7 @@ if not sys.stdout.isatty():
     cast(io.TextIOWrapper, sys.stderr).reconfigure(line_buffering=True)
 
 import args_utils
+import nic_setup
 from warmup_monitor import poll_control_port
 
 
@@ -37,14 +38,6 @@ from diagnosis_utils import check_port_available, DiagnosisRecorder
 BENCHPRESS_ROOT = pathlib.Path(os.path.abspath(__file__)).parents[2]
 TAO_BENCH_DIR = os.path.join(BENCHPRESS_ROOT, "benchmarks", "tao_bench")
 SERVER_PROFILING_DELAY = 120
-
-
-def get_affinitize_nic_path():
-    default_path = "/usr/local/bin/affinitize_nic"
-    if os.path.exists(default_path):
-        return default_path
-    else:
-        return os.path.join(TAO_BENCH_DIR, "affinitize/affinitize_nic.py")
 
 
 def get_os_release_info():
@@ -175,97 +168,8 @@ def profile_server():
     return p_prof
 
 
-def get_iolocal_cores(interface_name):
-    """Discover CPU cores that are local to the IO die (IOD) for the given NIC.
-
-    1. Get PCIe BDF from ethtool -i {interface_name}
-    2. Read /sys/class/pci_bus/{bdf}/cpulistaffinity to get IOD-local cores
-    Returns a list of individual core numbers.
-    """
-    # Get PCIe BDF (bus-info) from ethtool
-    result = subprocess.run(
-        ["ethtool", "-i", interface_name],
-        capture_output=True,
-        text=True,
-    )
-    bdf = None
-    for line in result.stdout.splitlines():
-        if line.startswith("bus-info:"):
-            bdf = line.split(":", 1)[1].strip()
-            break
-    if not bdf:
-        raise RuntimeError(
-            f"Could not determine PCIe BDF for interface {interface_name}"
-        )
-
-    # Extract the bus portion (e.g., "0000:c1" from "0000:c1:00.0")
-    # /sys/class/pci_bus/ uses the domain:bus format
-    parts = bdf.split(":")
-    if len(parts) >= 2:
-        pcie_bus = f"{parts[0]}:{parts[1]}"
-    else:
-        pcie_bus = bdf
-
-    # Read cpulistaffinity for this PCIe bus
-    affinity_path = f"/sys/class/pci_bus/{pcie_bus}/cpulistaffinity"
-    with open(affinity_path, "r") as f:
-        cpu_list_str = f.read().strip()
-    if not cpu_list_str:
-        raise RuntimeError(f"Could not read IOD-local CPU list from {affinity_path}")
-
-    # Expand range notation (e.g. "64-127,192-255") into individual core numbers
-    cores = []
-    for part in cpu_list_str.split(","):
-        if "-" in part:
-            start, end = part.split("-", 1)
-            cores.extend(range(int(start), int(end) + 1))
-        else:
-            cores.append(int(part))
-    return cores
-
-
-def affinitize_nic(args):
-    n_cores = len(os.sched_getaffinity(0))
-    n_channels = int(n_cores * args.nic_channel_ratio)
-    # set # channels
-    try:
-        cmd = ["ethtool", "-L", args.interface_name, "combined", str(n_channels)]
-        run_cmd(cmd)
-    except Exception as e:
-        print(f"Failed to set channels to {n_channels}: {str(e)}")
-    # set affinity
-    try:
-        cmd = [
-            get_affinitize_nic_path(),
-            "-f",
-            "-a",
-            "--xps",
-        ]
-        if args.affinitize_iolocal_cores:
-            iolocal_cores = get_iolocal_cores(args.interface_name)
-            cmd += [
-                "--cpus",
-            ] + [str(c) for c in iolocal_cores]
-        elif args.hard_binding:
-            cmd += [
-                "--cpus",
-                " ".join(str(x) for x in range(n_channels)),
-            ]
-        else:
-            cmd += [
-                "-A",
-                "all-nodes",
-                "--max-cpus",
-                str(n_channels),
-            ]
-        run_cmd(cmd)
-    except Exception as e:
-        print(f"Failed to set affinity: {str(e)}")
-
-
 def run_server(args):
     n_cores = len(os.sched_getaffinity(0))
-    n_channels = int(n_cores * args.nic_channel_ratio)
 
     # Determine port number early so we can check if it's available
     if args.port_number > 0:
@@ -287,8 +191,12 @@ def run_server(args):
         print("Port is not available, exiting...")
         sys.exit(1)
 
-    if args.interface_name != "lo":
-        affinitize_nic(args)
+    if args.interface_name != "lo" and not args.skip_nic_setup:
+        n_channels = nic_setup.get_channel_count(
+            args.interface_name, n_cores, args.nic_channel_ratio
+        )
+        n_channels = nic_setup.configure_nic(args, n_channels)
+        print(f"Using {n_channels} NIC channels")
     # number of threads for various paths
     if hasattr(args, "num_fast_threads") and args.num_fast_threads > 0:
         n_threads = args.num_fast_threads
@@ -303,9 +211,7 @@ def run_server(args):
         n_slow_threads = max(int(n_threads * args.slow_to_fast_ratio), 1)
     # memory size
     n_mem = int(args.memsize * 1024 * args_utils.MEM_USAGE_FACTOR)
-    print(
-        f"Use {n_channels} NIC channels, {n_threads} fast threads and {n_mem} MB cache memory"
-    )
+    print(f"Use {n_threads} fast threads and {n_mem} MB cache memory")
 
     s_binary = os.path.join(TAO_BENCH_DIR, "tao_bench_server")
     extended_options = [
@@ -633,6 +539,12 @@ def init_parser():
         type=int,
         default=11211,
         help="port number of server",
+    )
+    server_parser.add_argument(
+        "--skip-nic-setup",
+        action="store_true",
+        help="leave the NIC channels and IRQ affinity untouched; "
+        + "run_autoscale sets them once for all instances",
     )
     server_parser.add_argument(
         "--num-fast-threads",

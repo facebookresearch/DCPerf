@@ -19,6 +19,7 @@ from datetime import datetime
 from parser import TaoBenchParser
 
 import args_utils
+import nic_setup
 from server_command import append_server_argument
 from warmup_monitor import LogTailer, WarmupControlServer, WarmupMonitor
 
@@ -102,6 +103,7 @@ def compose_server_cmd(args, cpu_core_range, memsize, port_number, instance_inde
     ]
     for argname, argval in server_args.items():
         append_server_argument(cmd, argname, argval)
+    cmd.append("--skip-nic-setup")
 
     if len(NUMA_NODES) > 1 and (args.bind_cpu > 0 or args.bind_mem > 0):
         numa_nodes_belong_to = check_nodes_of_cpu_range(cpu_core_range, NUMA_NODES)
@@ -433,6 +435,14 @@ def run_server(args):
             )
 
     core_ranges = distribute_cores(args.num_servers)
+    if args.interface_name != "lo":
+        n_channels = nic_setup.get_channel_count(
+            args.interface_name,
+            len(os.sched_getaffinity(0)),
+            args.nic_channel_ratio,
+        )
+        n_channels = nic_setup.configure_nic(args, n_channels)
+        print(f"Using {n_channels} NIC channels")
     # memory size - split evenly for each server
     n_mem = float(args.memsize)
     mem_per_inst = n_mem / args.num_servers
