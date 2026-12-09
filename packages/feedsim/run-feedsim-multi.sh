@@ -33,22 +33,8 @@ for node_dir in "${FEEDSIM_SYS_NODE_ROOT}"/node[0-9]*; do
     [ -n "$cpu_list" ] || continue
     CPU_NUMA_NODES+=("${node_dir##*node}")
 done
-NUM_CPU_NUMA_NODES="${#CPU_NUMA_NODES[@]}"
-if [ "$NUM_CPU_NUMA_NODES" -eq 0 ]; then
-    NUM_CPU_NUMA_NODES=1
-fi
-NUMA_INSTANCE_MODE=0
-
-# Calculate number of instances based on physical cores (1 instance per 50 physical cores).
-# nproc returns logical cores; divide by 2 when SMT is active to get physical cores.
-NCPU="${FEEDSIM_NPROC:-$(nproc)}"
-SMT_ACTIVE="${FEEDSIM_SMT_ACTIVE:-$(cat /sys/devices/system/cpu/smt/active 2>/dev/null || echo 0)}"
-if [ "$SMT_ACTIVE" -eq 1 ]; then
-    PHYS_CORES="$(( NCPU / 2 ))"
-else
-    PHYS_CORES="$NCPU"
-fi
-NUM_INSTANCES="$(( ( PHYS_CORES + 49 ) / 50 ))"
+NUM_INSTANCES=0
+BIND_MEMORY=1
 
 show_help() {
 cat <<EOF
@@ -56,7 +42,10 @@ Usage: ${0##*/} [OPTION]...
 
     -h Display this help and exit
     -n Number of parallel instances to run. Use -1 for one per CPU NUMA node.
-       Default: $(( ( PHYS_CORES + 49 ) / 50 ))
+       Default: one instance per 128 physical cores in each CPU NUMA node.
+    --no-bind-memory Keep CPU pinning and inherit the caller's memory policy.
+
+Memory binding is used only with multiple instances and multiple CPU NUMA nodes.
 
 Any remaining arguments are passed to run.sh
 
@@ -67,39 +56,40 @@ SCRIPT_NAME="$(basename "$0")"
 echo "${SCRIPT_NAME}: DCPERF_PERF_RECORD=${DCPERF_PERF_RECORD}"
 
 
+FORWARDED_ARGS=()
 while [ $# -ne 0 ]; do
     case $1 in
         -n)
-            if [ "$2" = -1 ]; then
-                NUM_INSTANCES="$NUM_CPU_NUMA_NODES"
-                if [ "${#CPU_NUMA_NODES[@]}" -gt 0 ]; then
-                    NUMA_INSTANCE_MODE=1
-                fi
-            elif [[ "$2" -gt 0 ]]; then
-                NUM_INSTANCES="$2"
+            if [ $# -lt 2 ]; then
+                echo "Invalid option: '-n' requires an argument" >&2
+                exit 1
             fi
+            if ! [[ "$2" =~ ^(-1|[0-9]+)$ ]]; then
+                echo "Invalid instance count: '$2'" >&2
+                exit 1
+            fi
+            NUM_INSTANCES="$2"
+            shift
+            ;;
+        --no-bind-memory)
+            BIND_MEMORY=0
             ;;
         -h|--help)
             show_help >&2
             exit 1
             ;;
-        *)  # end of input
-            break
-    esac
-
-    case $1 in
-        -n|-i)
-            if [ -z "$2" ]; then
-                echo "Invalid option: '$1' requires an argument" 1>&2
-                exit 1
-            fi
-            shift   # Additional shift for the argument
+        *)
+            FORWARDED_ARGS+=("$1")
             ;;
     esac
     shift # pop the previously read argument
 done
+set -- "${FORWARDED_ARGS[@]}"
 
-
+CPU_PLAN=$(python3 "${FEEDSIM_ROOT}/feedsim_cpu_plan.py" \
+    --node-root "$FEEDSIM_SYS_NODE_ROOT" --instances "$NUM_INSTANCES") || exit 1
+mapfile -t CPU_RANGES <<< "$CPU_PLAN"
+NUM_INSTANCES="${#CPU_RANGES[@]}"
 
 PORT=21212
 PIDS=()
@@ -321,48 +311,6 @@ trap cleanup_multi EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-function get_cpu_range() {
-    total_instances="$1"
-    inst_id="$2"
-    if [ "$NUMA_INSTANCE_MODE" -eq 1 ]; then
-        local node="${CPU_NUMA_NODES[$inst_id]}"
-        local cpu_list
-        cpu_list="$(cat "${FEEDSIM_SYS_NODE_ROOT}/node${node}/cpulist")"
-        echo "${cpu_list//[[:space:]]/}"
-        return
-    fi
-    has_smt="$SMT_ACTIVE"
-    NPROC="$NCPU"
-    if [ "$has_smt" -eq 1 ]; then
-        NCORES="$((NPROC / 2))"
-    else
-        NCORES="$NPROC"
-    fi
-    CORES_PER_INST="$((NCORES / total_instances))"
-    REMAINING_CORES="$((NCORES - CORES_PER_INST * total_instances))"
-    EXTRA_CORE=0
-    OFFSET=0
-    if [ "$inst_id" -lt "$REMAINING_CORES" ]; then
-        EXTRA_CORE=1
-        OFFSET="$inst_id"
-    else
-        EXTRA_CORE=0
-        OFFSET="$REMAINING_CORES"
-    fi
-
-    PHY_CORE_BASE="$((CORES_PER_INST * inst_id + OFFSET))"
-    PHY_CORE_END="$((PHY_CORE_BASE + CORES_PER_INST + EXTRA_CORE - 1))"
-
-    RES="${PHY_CORE_BASE}-${PHY_CORE_END}"
-    if [ "$has_smt" -eq 1 ]; then
-        SMT_BASE="$((NPROC / 2 + CORES_PER_INST * inst_id + OFFSET))"
-        SMT_END="$((SMT_BASE + CORES_PER_INST + EXTRA_CORE - 1))"
-        RES="${RES},${SMT_BASE}-${SMT_END}"
-    fi
-
-    echo "$RES"
-}
-
 function cpulists_overlap() {
     local left_list="$1"
     local right_list="$2"
@@ -416,7 +364,7 @@ function configure_binding() {
     local numa_nodes
 
     BINDING_CMD=(taskset --cpu-list "$core_range")
-    if [ "$NUM_INSTANCES" -le 1 ] || [ "$NUM_CPU_NUMA_NODES" -le 1 ]; then
+    if [ "$NUM_INSTANCES" -eq 1 ] || [ "${#CPU_NUMA_NODES[@]}" -le 1 ] || [ "$BIND_MEMORY" -eq 0 ]; then
         return
     fi
     if ! command -v numactl >/dev/null 2>&1; then
@@ -439,7 +387,7 @@ if [[ -z "$IS_RERUN" ]]; then
 fi
 # shellcheck disable=SC2086
 for i in $(seq 1 ${NUM_INSTANCES}); do
-    CORE_RANGE="$(get_cpu_range "${NUM_INSTANCES}" "$((i - 1))")"
+    CORE_RANGE="${CPU_RANGES[$((i - 1))]}"
     configure_binding "$CORE_RANGE"
     MOCK_PORT=$((MOCK_SERVICES_PORT_BASE + i - 1))
     MOCK_LOG="${FEEDSIM_ROOT}/mock_services_${i}.log"
@@ -467,8 +415,6 @@ for i in $(seq 1 ${NUM_INSTANCES}); do
     # shellcheck disable=SC2068,SC2069
     IS_AUTOSCALE_RUN=${NUM_INSTANCES} FEEDSIM_INSTANCE_ID=${i} MOCK_SERVICES_PORT=${MOCK_PORT} stdbuf -i0 -o0 -e0 "${BINDING_CMD[@]}" "${FEEDSIM_ROOT}"/run.sh -p "${PORT}" -o "feedsim_results_${FIXQPS_SUFFIX}${i}.txt" $@ 2>&1 > "${FEEDSIM_LOG_PREFIX}${i}.log" &
     PIDS+=("$!")
-    PHY_CORE_ID=$((PHY_CORE_ID + CORES_PER_INST))
-    SMT_ID=$((SMT_ID + CORES_PER_INST))
     PORT=$((PORT + 1))
 done
 
