@@ -226,8 +226,10 @@ if(ADSIM_TORCHSCRIPT_OPS)
             "-Wl,--no-whole-archive"
             "-Wl,--start-group" ${TORCH_STATIC_DEPS} "-Wl,--end-group"
             ${OpenMP_omp_LIBRARY} numa pthread dl rt m)
-        target_link_options(torchscriptops INTERFACE
-            "LINKER:--wrap=mkl_serv_intel_cpu_true")
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64")
+            target_link_options(torchscriptops INTERFACE
+                "LINKER:--wrap=mkl_serv_intel_cpu_true")
+        endif()
     else()
         target_link_libraries(torchscriptops
             data_objects
@@ -245,7 +247,7 @@ if(ADSIM_TORCHSCRIPT_OPS)
 
     # Dwarfs.cc with TorchScriptOps in KERNEL_DICT, linked ahead of libdwarfs.a
     add_library(dwarfs_torch OBJECT Dwarfs.cc Dwarfs.h)
-    if(ADSIM_STATIC_TORCH)
+    if(ADSIM_STATIC_TORCH AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64")
         # An object library is linked whole, so the wrapper is there when the
         # MKL archives need it
         target_sources(dwarfs_torch PRIVATE MklIntelCpuTrue.cpp)

@@ -77,16 +77,25 @@ if(ADSIM_TORCHSCRIPT_OPS)
 endif()
 
 option(ADSIM_STATIC_TORCH
-    "Link libtorch_cpu, libc10, their dependencies and MKL into adsim_server_torch"
+    "Link libtorch_cpu, libc10, their dependencies and their BLAS into adsim_server_torch"
     OFF)
 if(ADSIM_TORCHSCRIPT_OPS AND ADSIM_STATIC_TORCH)
     # The static libraries build-libtorch-static.sh gathers, in link order
     set(TORCH_STATIC_LIB_DIR "" CACHE PATH
         "Directory with libtorch_cpu.a and the static libraries it needs")
     set(TORCH_STATIC_DEPS)
-    foreach(lib pthreadpool cpuinfo pytorch_qnnpack nnpack fbgemm ittnotify
-            tensorpipe gloo kineto dnnl jitprofiling clog asmjit tensorpipe_uv
-            onnx onnx_proto protobuf sleef mkl_intel_lp64 mkl_gnu_thread mkl_core)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64")
+        set(TORCH_STATIC_LIBS pthreadpool cpuinfo pytorch_qnnpack nnpack fbgemm
+            ittnotify tensorpipe gloo kineto dnnl jitprofiling clog asmjit
+            tensorpipe_uv onnx onnx_proto protobuf sleef mkl_intel_lp64
+            mkl_gnu_thread mkl_core)
+    else()
+        set(TORCH_STATIC_LIBS pthreadpool cpuinfo pytorch_qnnpack nnpack fbgemm
+            kleidiai tensorpipe gloo kineto dnnl arm_compute_graph arm_compute
+            clog asmjit tensorpipe_uv onnx onnx_proto protobuf sleef openblas
+            mimalloc)
+    endif()
+    foreach(lib ${TORCH_STATIC_LIBS})
         set(path "${TORCH_STATIC_LIB_DIR}/lib${lib}.a")
         if(NOT EXISTS "${path}")
             message(FATAL_ERROR "ADSIM_STATIC_TORCH needs ${path}")
