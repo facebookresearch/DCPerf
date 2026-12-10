@@ -55,14 +55,19 @@ def get_channel_count(interface_name: str, n_cpus: int, ratio: float) -> int:
 
 def irq_affinity_args(args: argparse.Namespace, n_channels: int) -> list[str]:
     """Return the affinitize_nic arguments that choose the IRQ CPUs."""
+    all_nodes = ["-A", "all-nodes", "--max-cpus", str(n_channels)]
     if args.irq_spread_all_cpus:
         cpus = args_utils.evenly_spaced_cpus(os.sched_getaffinity(0), n_channels)
-    elif args.affinitize_iolocal_cores:
-        cpus = get_iolocal_cores(args.interface_name, n_channels)
     elif args.hard_binding:
         cpus = list(range(n_channels))
+    elif args.affinitize_iolocal_cores:
+        try:
+            cpus = get_iolocal_cores(args.interface_name, n_channels)
+        except (OSError, RuntimeError, ValueError) as e:
+            print(f"WARNING: no io-local CPUs ({e}); spreading IRQs over all nodes")
+            return all_nodes
     else:
-        return ["-A", "all-nodes", "--max-cpus", str(n_channels)]
+        return all_nodes
     return ["--cpus"] + [str(c) for c in cpus]
 
 
