@@ -155,10 +155,10 @@ def add_common_server_args(server_parser: ArgumentParser) -> List[Tuple[str, str
     server_parser.add_argument(
         "--affinitize-iolocal-cores",
         type=int,
-        default=0,
-        help="set to non-zero to pin NIC IRQs to one CPU per channel from the "
-        + "NUMA node local to the NIC, split evenly across its L3 groups and "
-        + "spaced evenly over the cores and SMT threads within each group",
+        default=1,
+        help="pin NIC IRQs to one CPU per channel from the NUMA node local to "
+        + "the NIC, split evenly across its L3 groups and spaced evenly over "
+        + "the cores and SMT threads within each group; set to 0 to disable",
     )
     server_parser.add_argument(
         "--irq-spread-all-cpus",
