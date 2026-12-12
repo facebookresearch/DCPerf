@@ -28,7 +28,7 @@ This installs all production benchmarks including:
 - **Serialization**: Thrift Protocol (Binary, Compact), Varint
 - **Data Structures**: F14 maps (folly)
 - **System Calls**: vdso_bench
-- **Math**: SLEEF SIMD math functions
+- **Math**: [mathlib](https://github.com/meta/mathchamp) SIMD math functions
 - **C++ standard library**: std::shared_ptr
 
 ## 2. Run Production Benchmark Suite
@@ -65,6 +65,14 @@ To generate aggregate scores across categories:
 ```bash
 python3 aggregate_result.py
 ```
+
+### Math Functions (mathlib)
+
+The math benchmark runs mathlib's throughput tool once per SIMD backend:
+- **x86_64**: `mathlib_avx2`, plus `mathlib_avx512` on CPUs with AVX-512 F/BW/VL/DQ
+- **aarch64**: `mathlib_neon`, plus `mathlib_sve128` on CPUs whose SVE vector length is 128 bits
+
+Each run reports the single-thread throughput (GB/s) of mathlib's 37 float functions over 2^20 elements, the median of 31 samples per function. mathlib returns the same results on every backend, so every variant is scored against the AVX2 baseline: the score is the weighted geometric mean of the `exp` (80%) and `log` (20%) throughput ratios.
 
 ## 3. Run Individual Microbenchmarks
 

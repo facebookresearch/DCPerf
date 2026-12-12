@@ -11,7 +11,6 @@ wdl_bench:
     - ./benchmarks/wdl_bench/ProtocolBench
     - ./benchmarks/wdl_bench/VarintUtilsBench
     - ./benchmarks/wdl_bench/wdl_build/glibc-build/benchtests/bench-memcmp
-    - ./benchmarks/wdl_bench/benchsleef128
     - ./benchmarks/wdl_bench/concurrency_concurrent_hash_map_bench
     - ./benchmarks/wdl_bench/container_hash_maps_bench
     - ./benchmarks/wdl_bench/erasure_code_perf
@@ -19,6 +18,7 @@ wdl_bench:
     - ./benchmarks/wdl_bench/hash_hash_benchmark
     - ./benchmarks/wdl_bench/libaegis_benchmark
     - ./benchmarks/wdl_bench/lzbench
+    - ./benchmarks/wdl_bench/mathlib_*
     - ./benchmarks/wdl_bench/memcpy_benchmark
     - ./benchmarks/wdl_bench/memset_benchmark
     - ./benchmarks/wdl_bench/openssl

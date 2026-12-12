@@ -34,7 +34,7 @@ prod_benchmark_thrift="ProtocolBench VarintUtilsBench"
 prod_benchmark_f14="container_hash_maps_bench"
 prod_benchmark_lock="synchronization_small_locks_benchmark synchronization_lifo_sem_bench"
 prod_benchmark_vdso="vdso_bench"
-prod_benchmark_math="benchsleef128 benchsleef256 benchsleef512 gemm_bench"
+prod_benchmark_math="mathlib_avx2 mathlib_avx512 mathlib_neon mathlib_sve128 gemm_bench"
 prod_benchmark_stdcpp="stdcpp_bench"
 
 # Compose prod_benchmarks from the category variables above.
@@ -42,7 +42,7 @@ prod_benchmark_stdcpp="stdcpp_bench"
 # run because it is architecture-specific and may not always be installed.
 prod_benchmarks="${prod_benchmark_list_mem} ${prod_benchmark_list_hash} ${prod_benchmark_compression} ${prod_benchmark_crypto} ${prod_benchmark_checksum} ${prod_benchmark_rng} ${prod_benchmark_chm} ${prod_benchmark_thrift} ${prod_benchmark_f14} ${prod_benchmark_lock} ${prod_benchmark_vdso} ${prod_benchmark_math% gemm_bench} ${prod_benchmark_stdcpp}"
 
-benchmark_non_json_list=("openssl" "libaegis_benchmark" "lzbench" "vdso_bench" "xxhash_benchmark" "concurrency_concurrent_hash_map_bench" "container_hash_maps_bench" "erasure_code_perf")
+benchmark_non_json_list=("openssl" "libaegis_benchmark" "lzbench" "vdso_bench" "xxhash_benchmark" "concurrency_concurrent_hash_map_bench" "container_hash_maps_bench" "erasure_code_perf" "mathlib_avx2" "mathlib_avx512" "mathlib_neon" "mathlib_sve128")
 
 exec_non_json() {
   local input="$1"
@@ -58,10 +58,18 @@ exec_non_json() {
 is_benchmark_supported() {
     local benchmark="$1"
 
-    if [[ "$benchmark" == "benchsleef512" ]]; then
-        [[ "$(uname -m)" == "x86_64" ]] && grep -qwm1 avx512f /proc/cpuinfo
-        return
-    fi
+    case "$benchmark" in
+        mathlib_avx512)
+            grep -qwm1 avx512f /proc/cpuinfo && grep -qwm1 avx512bw /proc/cpuinfo &&
+                grep -qwm1 avx512vl /proc/cpuinfo && grep -qwm1 avx512dq /proc/cpuinfo
+            return
+            ;;
+        mathlib_sve128)
+            # sve_default_vector_length is in bytes.
+            [[ "$(cat /proc/sys/abi/sve_default_vector_length 2>/dev/null)" == "16" ]]
+            return
+            ;;
+    esac
 
     return 0
 }
@@ -87,9 +95,10 @@ declare -A prod_benchmark_config=(
     ['xxhash_benchmark']="xxh3"
     ['bench-memcmp']=""
     ['erasure_code_perf']=""
-    ['benchsleef128']="--benchmark_format=json"
-    ['benchsleef256']="--benchmark_format=json"
-    ['benchsleef512']="--benchmark_format=json"
+    ['mathlib_avx2']="--samples 31"
+    ['mathlib_avx512']="--samples 31"
+    ['mathlib_neon']="--samples 31"
+    ['mathlib_sve128']="--samples 31"
     ['stdcpp_bench']="--benchmark_format=json"
     ['gemm_bench']="--benchmark_format=json"
 )
@@ -140,7 +149,7 @@ main() {
     valid_prod_benchmarks=()
     for bin in $prod_benchmark_candidates; do
         if ! is_benchmark_supported "$bin"; then
-            echo "Skipping $bin (requires x86_64 with AVX-512F)"
+            echo "Skipping $bin (not supported by this CPU)"
         elif [ -f "./$bin" ]; then
             valid_prod_benchmarks+=("$bin")
             # echo "Adding $bin to run list"

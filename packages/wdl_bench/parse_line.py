@@ -9,6 +9,8 @@ import re
 
 _TIME_UNIT_RE = re.compile(r"([0-9](n|m|u|f|p)s)|([0-9]s)")
 _HASH_MAP_OPS_RE = re.compile(r"^(Find)|(Insert)|(InsertSqBr)|(Erase)|(Iter)")
+# A row of mathlib's benchmark table: function, GB/s, ns/element, domain.
+_MATHLIB_ROW_RE = re.compile(r"^(\w+)\s+([0-9.]+)\s+[0-9.]+\s+\[")
 
 _THROUGHPUT_SUFFIX = {
     "K": 1e3,
@@ -214,6 +216,16 @@ def parse_line_erasure_code_perf(f, sum_c):
             sum_c[name + ": MB/s"] = value
 
 
+def parse_line_mathlib(f, sum_c):
+    for line in f:
+        if line.startswith("backend "):
+            sum_c["config"] = line.strip()
+            continue
+        match = _MATHLIB_ROW_RE.match(line)
+        if match:
+            sum_c[match.group(1) + ": GB/s"] = float(match.group(2))
+
+
 # Registry mapping benchmark names to parser functions.
 # The default parser (parse_line) is used for benchmarks not listed here.
 PARSER_REGISTRY = {
@@ -225,6 +237,10 @@ PARSER_REGISTRY = {
     "xxhash_benchmark": parse_line_xxhash_benchmark,
     "container_hash_maps_bench": parse_line_container_hash_maps_bench,
     "erasure_code_perf": parse_line_erasure_code_perf,
+    "mathlib_avx2": parse_line_mathlib,
+    "mathlib_avx512": parse_line_mathlib,
+    "mathlib_neon": parse_line_mathlib,
+    "mathlib_sve128": parse_line_mathlib,
 }
 
 
