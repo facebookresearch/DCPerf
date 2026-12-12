@@ -60,31 +60,16 @@ def max_value(values: list[float]) -> float:
     return max(values)
 
 
-# For sleef, we use the benchsleef256 results collected on
-# Intel Cooperlake as the baseline since AVX512 may not be enabled
-# on many prod servers.
-baseline_sleef_vec_width = 256
-
-
-def generate_sleef_benchmark_name(
-    math_function_name: str,
-    vector_bit_length: int,
-    value_range: str,
-    is_sve: bool = False,
-) -> str:
-    if is_sve:
-        element_count = "x"
-        vector_bit_length = ""
-        precision = "_u10sve"
-        vector_name = "sve"
-    else:
-        element_count = str(int(vector_bit_length / 32))
-        vector_bit_length = str(vector_bit_length)
-        precision = "_u10"
-        vector_name = "vector"
-
-    benchmark_name = f"MB_Sleef_{math_function_name}{element_count}{precision}_{vector_name}f{vector_bit_length}_{value_range}"
-    return benchmark_name
+# mathlib returns the same results on every SIMD backend, so all of its
+# variants are scored against the AVX2 results collected on Intel Cooper Lake;
+# AVX512 may not be enabled on many prod servers.
+MATHLIB_BENCHMARKS: set[str] = {
+    "mathlib_avx2",
+    "mathlib_avx512",
+    "mathlib_neon",
+    "mathlib_sve128",
+}
+MATHLIB_BASELINE = "mathlib_avx2"
 
 
 def extract_gbench_metric(
@@ -103,55 +88,15 @@ def extract_gbench_metric(
     return results
 
 
-def compute_sleef_score(
-    benchmark_name: str, sum_baseline: dict[str, Any], sum_c: dict[str, Any]
-) -> float:
-    # Function name, value range
-    math_functions = [["expf", "-700_700"], ["logf", "0_1e+38"]]
-    math_function_weights = [80, 20]
+def compute_mathlib_score(sum_baseline: dict[str, Any], sum_c: dict[str, Any]) -> float:
+    # Function name, weight
+    math_functions = {"exp": 80, "log": 20}
 
-    baseline_names = []
-    for math_function in math_functions:
-        baseline_names.append(
-            generate_sleef_benchmark_name(
-                math_function[0], baseline_sleef_vec_width, math_function[1]
-            )
-        )
-
-    baseline_time = weighted_geomean(
-        extract_gbench_metric(sum_baseline, baseline_names, "NSperEl"),
-        math_function_weights,
-    )
-
-    sve_variant_names = []
-    for math_function in math_functions:
-        sve_variant_names.append(
-            generate_sleef_benchmark_name(math_function[0], "x", math_function[1], True)
-        )
-
-    sve_ns_per_elem = extract_gbench_metric(sum_c, sve_variant_names, "NSperEl")
-    if len(sve_ns_per_elem) > 0:
-        sve_variant_time = weighted_geomean(sve_ns_per_elem, math_function_weights)
-    else:
-        sve_variant_time = float("inf")
-
-    fixed_vl_variant_names = []
-    for math_function in math_functions:
-        fixed_vl_variant_names.append(
-            generate_sleef_benchmark_name(
-                math_function[0],
-                int(benchmark_name[-3:]),
-                math_function[1],
-            )
-        )
-    fixed_vl_variant_time = weighted_geomean(
-        extract_gbench_metric(sum_c, fixed_vl_variant_names, "NSperEl"),
-        math_function_weights,
-    )
-
-    score = baseline_time / min(fixed_vl_variant_time, sve_variant_time)
-
-    return score
+    ratios = [
+        sum_c[f"{name}: GB/s"] / sum_baseline[f"{name}: GB/s"]
+        for name in math_functions
+    ]
+    return weighted_geomean(ratios, list(math_functions.values()))
 
 
 def extract_memcmp_timings(
@@ -539,8 +484,8 @@ def compute_benchmark_score(
 
         if benchmark_name in _CUSTOM_SCORERS:
             score = _CUSTOM_SCORERS[benchmark_name](sum_baseline, sum_c)
-        elif benchmark_name.startswith("benchsleef"):
-            score = compute_sleef_score(benchmark_name, sum_baseline, sum_c)
+        elif benchmark_name in MATHLIB_BENCHMARKS:
+            score = compute_mathlib_score(sum_baseline, sum_c)
         elif benchmark_name in _RATE_BASED:
             skip_set = _SKIP_SETS.get(benchmark_name)
             score = compute_score_from_rate(sum_baseline, sum_c, skip_set)
@@ -564,10 +509,8 @@ def main() -> None:
 
     benchmark_name = sys.argv[1]
     input_file_name = "out_" + benchmark_name + ".json"
-    if benchmark_name.startswith("benchsleef"):
-        baseline_name = "baseline_results/baseline_benchsleef{}.json".format(
-            baseline_sleef_vec_width
-        )
+    if benchmark_name in MATHLIB_BENCHMARKS:
+        baseline_name = f"baseline_results/baseline_{MATHLIB_BASELINE}.json"
     else:
         baseline_name = "baseline_results/baseline_" + benchmark_name + ".json"
 

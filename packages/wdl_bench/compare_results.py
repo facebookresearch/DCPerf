@@ -16,7 +16,6 @@ and outputs the ratios (file1/file2) sorted from high to low.
 Special handling is provided for:
 - xxhash_benchmark
 - concurrency_concurrent_hash_map_bench
-- benchsleef (benchsleef128, benchsleef256, benchsleef512)
 - bench-memcmp
 """
 
@@ -42,8 +41,6 @@ def detect_benchmark_type(filename: str) -> str:
         return "xxhash_benchmark"
     elif "concurrent_hash_map" in basename:
         return "concurrency_concurrent_hash_map_bench"
-    elif "benchsleef" in basename:
-        return "benchsleef"
     elif "memcmp" in basename:
         return "bench-memcmp"
     else:
@@ -103,24 +100,6 @@ def extract_memcmp_timings_for_compare(
     return results
 
 
-def extract_sleef_results(data: dict[str, Any]) -> dict[str, float]:
-    """
-    Extract results from benchsleef format.
-
-    Args:
-        data: The JSON data containing benchmark results
-
-    Returns:
-        Dictionary mapping benchmark name to NSperEl value
-    """
-    results = {}
-    for benchmark in data.get("benchmarks", []):
-        name = benchmark.get("name", "")
-        if "NSperEl" in benchmark:
-            results[name] = float(benchmark["NSperEl"])
-    return results
-
-
 def extract_concurrent_hash_map_results(data: dict[str, Any]) -> dict[str, float]:
     """
     Extract results from concurrency_concurrent_hash_map_bench format.
@@ -160,7 +139,6 @@ def extract_default_results(data: dict[str, Any]) -> dict[str, float]:
 _EXTRACTOR_REGISTRY = {
     "xxhash_benchmark": extract_xxhash_results,
     "bench-memcmp": extract_memcmp_timings_for_compare,
-    "benchsleef": extract_sleef_results,
     "concurrency_concurrent_hash_map_bench": extract_concurrent_hash_map_results,
 }
 

@@ -67,7 +67,7 @@ declare -A REPOS=(
     ['xxhash']='https://github.com/Cyan4973/xxHash.git'
     ['glibc']='https://sourceware.org/git/glibc.git'
     ['isa-l']='https://github.com/intel/isa-l.git'
-    ['sleef']='https://github.com/shibatch/sleef.git'
+    ['mathlib']='https://github.com/meta/mathchamp.git'
     ['aocl']='https://github.com/amd/aocl.git'
     ['acl']='https://github.com/ARM-software/ComputeLibrary.git'
     ['onednn']='https://github.com/uxlfoundation/oneDNN.git'
@@ -83,7 +83,7 @@ declare -A TAGS=(
     ['xxhash']='136cc1f8fe4d5ea62a7c16c8424d4fa5158f6d68'
     ['glibc']="glibc-${GLIBC_VERSION}"
     ['isa-l']='d36de972efc18f2e85ca182a8b6758ecc7da512b'
-    ['sleef']='3.8'
+    ['mathlib']='4e498859def6b5e7fbf13b0268ce149b5f42855f'
     ['aocl']='AOCL-5.2'
     ['acl']='v52.8.0'
     ['onednn']='v3.10.2'
@@ -482,76 +482,25 @@ build_isa_l()
     popd || exit
 }
 
-build_sleef()
+build_mathlib()
 {
-    lib='sleef'
+    lib='mathlib'
     pushd "${WDL_SOURCE}"
     clone "$lib" || { echo "ERROR: Failed to clone $lib"; exit 1; }
-    cd "$lib" || exit
-    # Please do not change tabs in the following patch to spaces because git apply
-    # is very sensitive to tabs and spaces.
-    # @lint-ignore-section TXT2 on
-    git apply - << 'EOF'
-diff --git a/src/libm-benchmarks/CMakeLists.txt b/src/libm-benchmarks/CMakeLists.txt
-index 379e541..7e8895d 100644
---- a/src/libm-benchmarks/CMakeLists.txt
-+++ b/src/libm-benchmarks/CMakeLists.txt
-@@ -13,6 +13,7 @@ ExternalProject_Add(googlebenchmark
-   CMAKE_ARGS -DBENCHMARK_DOWNLOAD_DEPENDENCIES=ON
-              -DCMAKE_BUILD_TYPE=Release
-              -DCMAKE_INSTALL_PREFIX=${CMAKE_BINARY_DIR}/googlebench
-+             -DCMAKE_INSTALL_LIBDIR=lib
-              -DBENCHMARK_ENABLE_GTEST_TESTS=OFF
- )
- include_directories(${CMAKE_BINARY_DIR}/googlebench/include)
-diff --git a/src/libm-benchmarks/benchmark_templates.hpp b/src/libm-benchmarks/benchmark_templates.hpp
-index 7a5fd24..075ad4c 100644
---- a/src/libm-benchmarks/benchmark_templates.hpp
-+++ b/src/libm-benchmarks/benchmark_templates.hpp
-@@ -25,7 +25,8 @@ static void BM_Sleef_templated_function(benchmark::State &state, Ret (*fun)(T),
-   for (auto _ : state) {
-     call_fun(fun, x);
-   }
--  int num_els_processed = state.iterations() * vector_len<T>;
-+  double num_els_processed = static_cast<double>(state.iterations()) *
-+      static_cast<double>(vector_len<T>);
-   state.counters["NSperEl"] =
-       benchmark::Counter(num_els_processed, benchmark::Counter::kIsRate |
-                                                 benchmark::Counter::kInvert);
-@@ -40,7 +41,8 @@ static void BM_Sleef_templated_function(benchmark::State &state,
-   for (auto _ : state) {
-     call_fun(fun, x0, x1);
-   }
--  int num_els_processed = state.iterations() * vector_len<T>;
-+  double num_els_processed = static_cast<double>(state.iterations()) *
-+      static_cast<double>(vector_len<T>);
-   state.counters["NSperEl"] =
-       benchmark::Counter(num_els_processed, benchmark::Counter::kIsRate |
-                                                 benchmark::Counter::kInvert);
-@@ -56,7 +58,8 @@ static void BM_Sleef_templated_function(benchmark::State &state,
-   for (auto _ : state) {
-     call_fun(fun, x, &p0, &p1);
-   }
--  int num_els_processed = state.iterations() * vector_len<T>;
-+  double num_els_processed = static_cast<double>(state.iterations()) *
-+      static_cast<double>(vector_len<T>);
-   state.counters["NSperEl"] =
-       benchmark::Counter(num_els_processed, benchmark::Counter::kIsRate |
-                                                 benchmark::Counter::kInvert);
-EOF
-    # @lint-ignore-section TXT2 off
-    mkdir build && cd build
-    cmake -DCMAKE_BUILD_TYPE=Release -DSLEEF_BUILD_BENCH=on ../
-    make -j "$(nproc)"
-    # Copy benchsleef128
-    cp "${WDL_SOURCE}/sleef/build/bin/benchsleef128" "${WDL_ROOT}/" || exit 1
-    # Copy benchsleef256 if it exists
-    if [ -f "${WDL_SOURCE}/sleef/build/bin/benchsleef256" ]; then
-        cp "${WDL_SOURCE}/sleef/build/bin/benchsleef256" "${WDL_ROOT}/" || exit 1
-    fi
-    # Copy benchsleef512 if it exists
-    if [ -f "${WDL_SOURCE}/sleef/build/bin/benchsleef512" ]; then
-        cp "${WDL_SOURCE}/sleef/build/bin/benchsleef512" "${WDL_ROOT}/" || exit 1
+    cd "$lib/tools" || exit
+    # One binary per SIMD backend. The SVE build fixes the vector length at
+    # 128 bits, so run_prod.sh only runs it on hosts with that length. Each
+    # binary is moved out so that make rebuilds benchmark for the next backend.
+    if [ "$ARCH" = "aarch64" ]; then
+        make benchmark CXX=clang++ ISA=neon
+        mv benchmark "${WDL_ROOT}/mathlib_neon"
+        make benchmark CXX=clang++ ISA=sve SVE_BITS=128
+        mv benchmark "${WDL_ROOT}/mathlib_sve128"
+    else
+        make benchmark CXX=clang++ ISA=avx2
+        mv benchmark "${WDL_ROOT}/mathlib_avx2"
+        make benchmark CXX=clang++ ISA=avx512
+        mv benchmark "${WDL_ROOT}/mathlib_avx512"
     fi
 
     popd || exit
@@ -679,7 +628,7 @@ case "$TARGET" in
         build_xxhash
         build_glibc
         build_isa_l
-        build_sleef
+        build_mathlib
         build_stdcpp
         build_gemm
         ;;
@@ -692,7 +641,7 @@ case "$TARGET" in
     xxhash)   build_xxhash ;;
     glibc)    build_glibc ;;
     isa_l)    build_isa_l ;;
-    sleef)    build_sleef ;;
+    mathlib)  build_mathlib ;;
     stdcpp)   build_stdcpp ;;
     gemm)  build_gemm ;;
     *)
