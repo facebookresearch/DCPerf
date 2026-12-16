@@ -6,434 +6,213 @@ LICENSE file in the root directory of this source tree.
 -->
 # UCacheBench
 
-UCacheBench is DCPerf's distributed data-caching benchmark and the successor to
-TaoBench. It models a look-aside cache service with a CacheLib server and an
-open-loop mcrouter client. The benchmark reports delivered QPS, latency, cache
-hit ratio, request accounting, and warmup health over an exact measurement
-window.
+UCacheBench models a distributed look-aside cache service with a CacheLib server
+and open-loop mcrouter clients. The supported Benchpress job is
+`ucache_bench_memory`; `production` and `extreme` are presets for that job.
 
-The single supported Benchpress job is **`ucache_bench_memory`**. `production`
-and `extreme` are hardware-autosizer modes for that job, not separate jobs.
+## Install and run
 
-## System requirements
-
-### Machine topology
-
-A distributed run needs one server machine and one or more client machines:
-
-- **Production** uses exactly one physical client host and targets approximately
-  60% server CPU utilization.
-- **Extreme** targets approximately 80% server CPU utilization and may use
-  additional physical clients when the generated process count requires them.
-- The server is the system under test. Client machines must retain enough CPU,
-  memory, network, and source-port headroom to deliver the requested open-loop
-  rate without drops.
-
-Place the server and clients on the same low-latency network. They must be able
-to resolve and reach each other over the configured data and administration
-ports. The default data port is `11212`; coordinated runs normally assign a
-separate administration port. Ensure the process file-descriptor limit is above
-the generated connection count.
-
-Use dedicated hosts for comparable performance results. Keep CPU frequency,
-turbo, NUMA, and other host policies stable across runs, and avoid unrelated
-workloads during warmup and measurement.
-
-### Supported software
-
-The source installer supports:
-
-- x86-64 and AArch64;
-- Ubuntu and Debian;
-- CentOS, RHEL, and Fedora;
-- at least 4 GiB of usable memory on the server.
-
-Run the installer as `root` or with equivalent package-install privileges and
-internet access. It invokes the system package manager and builds pinned
-open-source dependencies. Install the package on the server and on every client
-host; each role uses package-local binaries. The shell examples below also use
-`jq` to construct role-specific JSON.
-
-The installer caps build parallelism at 16 jobs to reduce memory pressure. Set
-`NPROC` to request a lower limit on smaller machines.
-
-## Installation
-
-From the DCPerf repository root, install the only supported job:
-
-```bash
-./benchpress_cli.py install ucache_bench_memory
-```
-
-Packaged deployments that expose `./benchpress` can use the equivalent command:
+Use dedicated bare-metal hosts: one server and one or more separate client hosts.
+Install the benchmark on every host, then launch the server:
 
 ```bash
 ./benchpress install ucache_bench_memory
+./benchpress run ucache_bench_memory -r server -k perf
 ```
 
-The installer downloads pinned dependencies, builds the server and client,
-runs a localhost traffic smoke test, and installs:
+From a source checkout, substitute `./benchpress_cli.py` for `./benchpress`.
+Installation requires package-manager privileges and dependency-download access.
+The source installer supports x86-64 and AArch64 on Ubuntu/Debian and
+CentOS/RHEL/Fedora. It caps build parallelism at 16; set `NPROC` to lower it.
 
-```text
-benchmarks/ucache_bench/server/ucachebench_server
-benchmarks/ucache_bench/client/ucachebench_client
-benchmarks/ucache_bench/client/bind_source.so
-```
-
-To reinstall after changing the package or toolchain:
+After the server's administration listener starts, Benchpress prints the command
+to execute once on **each** client host. Use the printed command: it includes the
+server hostname, data port, administration port, and `autosize_client=1`. For
+example:
 
 ```bash
-./benchpress_cli.py install -f ucache_bench_memory
+./benchpress run ucache_bench_memory -r client \
+  -i '{"server_host":"SERVER","server_port":11212,"admin_port":11213,"autosize_client":1}'
 ```
 
-## Recommended workflow
+Hosts need routable IPv6 addresses on the selected interface, connectivity to the
+data/administration ports and control-plane port (12211 by default), and a
+file-descriptor limit above the generated connection budget. Runtime setup
+requires root privileges to create temporary per-process source addresses and
+configure the NIC. Source addresses are removed on exit. The control and admin
+services are unauthenticated benchmark protocols; use trusted benchmark hosts.
 
-Run autosizing on the **server under test** so CPU affinity, cgroup memory, and
-NUMA detection describe the measured machine. The examples below use a
-production run; use `VARIANT=extreme` for the extreme topology.
-
-### 1. Choose a calibration point and generate parameters
-
-If no prior measurement exists, ask the autosizer for a conservative seed from
-a measured baseline request latency:
+No manual `autosize.sh` invocation is required. The server runner detects CPU
+and memory resources, resolves zero placeholders, and supplies client settings.
+Positive resource and topology overrides take precedence:
 
 ```bash
-export VARIANT=production
-export BASELINE_LATENCY_US=1000  # replace with the measured baseline
-SEED_RECOMMENDATION="$(
-  ./packages/ucache_bench/autosize.sh \
-    --variant="$VARIANT" \
-    --baseline-latency-us="$BASELINE_LATENCY_US"
-)"
-export AGGREGATE_QPS="$(
-  jq -r '.derived.effective_aggregate_qps' <<<"$SEED_RECOMMENDATION"
-)"
+./benchpress run ucache_bench_memory -r server -k perf \
+  -i '{"memory_mb":65536,"rpc_io_threads":64,"num_client_hosts":2}'
+./benchpress run ucache_bench_memory -r server -k perf \
+  -i '{"variant":"extreme","num_client_hosts":2}'
 ```
 
-The seed is a first experiment, not a capacity estimate. If a prior calibrated
-point exists, set `AGGREGATE_QPS` to that value instead. Generate one flat
-parameter object for the selected point:
+`client_processes` is the total across all hosts; `client_proxies` is per process.
+Production defaults to one client host. Add hosts when per-process pacing drops
+or client CPU/network pressure limit delivered load. Keep the total process,
+proxy and connection counts constant when testing client-host capacity.
+
+## Population and workload discovery
+
+The memory job enables `server_warmup=1`. A Thrift control plane tracks server
+registration, population, readiness and resource heartbeats, and balances client
+assignments across registered instances. Clients wait for all expected instances
+to become ready, then retrieve their endpoint, object-size distribution, and
+inclusive GET/SET key ranges.
+
+Each server populates consecutive numbered keys from a random starting key,
+using sizes sampled deterministically from the selected distribution. Planning
+accounts for key storage, item metadata, CacheLib allocation classes and slab
+rounding. The default fill fraction is 0.99 and population uses 16 workers. The
+server verifies the planned resident count and zero evictions before readiness.
+`SERVER_POPULATION_RESULT` reports planning and insertion times and resident keys.
+
+SETs update the populated range. GETs sample a larger uniform range sized for
+`target_hit_ratio=0.84`. Miss keys remain cold, and `refill_on_miss=0` is the
+default. The benchmark uses `traffic_dist.json`; choose another profile on the
+server with `distribution_config`. Clients fetch its distribution through Thrift,
+so a custom profile only needs to exist on the server.
 
 ```bash
-PARAMS="$(
-  ./packages/ucache_bench/autosize.sh \
-    --variant="$VARIANT" \
-    --aggregate-qps="$AGGREGATE_QPS" \
-    --params-only
-)"
+./benchpress run ucache_bench_memory -r server -k perf \
+  -i '{"distribution_config":"./packages/ucache_bench/traffic_dist_v2.json","target_hit_ratio":0.84}'
 ```
 
-The autosizer divides aggregate QPS across all client processes. Derive the
-required host and process counts from the same object:
+Server population supports DRAM caches and uniform selection with GET-miss
+refills disabled. `key_count` and `key_range_factor` do not determine the
+populated mode's ranges. See [SIZING.md](SIZING.md) for the capacity model.
+
+For a multi-instance experiment, launch a shared native control-plane process
+with `--control_plane_only=true`, `--control_plane_port=12211`,
+`--control_plane_servers=N`, `--control_server_hostname=SERVER` and
+`--distribution_config=PATH`. Launch each server runner with
+`--server-warmup=1 --control-plane-external=1 --control-plane-servers=N` and
+unique data/admin ports. Partition server CPU and memory explicitly, and use
+the same profile for every instance. Benchpress's default job starts one instance;
+it does not automatically partition the host into multiple servers.
+
+## CPU calibration and fixed QPS
+
+After population, clients activate connections, ramp processes, and stabilize.
+The server then calibrates aggregate offered logical QPS using delivered QPS and
+measured CPU as feedback. Calibration samples last 60 seconds, with a maximum
+of ten samples including confirmations. Two consecutive healthy samples at the
+same offered rate must fall inside the calibration band before measurement.
+
+| Preset | CPU scope | Calibration band | Measurement acceptance |
+|---|---|---|---|
+| Production | Server process | 49.5–50.5% | 49–52% |
+| Extreme | Server process | 80–81% | 79.5–82.5% |
+
+Process CPU includes all server threads and is normalized by elapsed wall time
+and visible logical CPUs. `cpu_criterion=host` selects whole-host busy CPU,
+including IRQ work and excluding idle/I/O wait. Both scopes are reported.
+
+Clients report successful logical replies and monotonic sample timestamps.
+Delivered QPS sums each client's successful replies divided by its own elapsed
+sample interval. GET hits, GET misses and successful SETs each count once;
+refill RPCs do not add logical operations. Corrections target the calibration
+band midpoint, use square-root damping near the target, and bound changes to
+0.67–1.5 times delivered QPS. Unhealthy traffic establishes an upper rate bound
+and receives a recovery interval. Failure to converge withholds measurement.
+
+The selected offered rate stays fixed during the 240-second measurement window.
+Calibration and measurement CPU bounds are separate; override `target_cpu`,
+`cpu_acceptance_min`, `cpu_acceptance_max`, `calibration_interval_seconds`, or
+`calibration_max_steps` on the server. CPU values are fractions, not percentages.
+
+A positive `fixed_qps` bypasses calibration and the CPU acceptance requirement:
 
 ```bash
-CLIENT_HOSTS="$(jq -r '.num_client_hosts' <<<"$PARAMS")"
-PROCESSES_PER_HOST="$(jq -r '.num_source_ips + 1' <<<"$PARAMS")"
-TOTAL_CLIENT_PROCESSES="$((CLIENT_HOSTS * PROCESSES_PER_HOST))"
-printf 'hosts=%s processes_per_host=%s total_processes=%s\n' \
-  "$CLIENT_HOSTS" "$PROCESSES_PER_HOST" "$TOTAL_CLIENT_PROCESSES"
+./benchpress run ucache_bench_memory -r server -k perf \
+  -i '{"fixed_qps":4000000}'
+python3 packages/ucache_bench/run.py server --autosize=1 --server-warmup=1 \
+  --fixed-qps=4000000 --real
 ```
 
-Production must report one physical client host. Extreme uses eight processes
-per host and may report more than one host.
+The aggregate offered rate must divide evenly across all client processes and
+provide at least one arrival per second per proxy. Use either `fixed_qps` or
+`aggregate_qps`; the latter seeds calibration. Population, activation,
+stabilization, measurement and client reliability validation still apply to
+fixed-QPS runs. They do not qualify reproduction of the preset CPU target.
 
-### 2. Build role-specific JSON
+## Reliability, completion and artifacts
 
-Choose a reachable IPv6 address for the server and a free administration port.
-The source-binding interposer requires an IPv6 destination. The data port
-defaults to `11212`.
+The default reliability budget is `max_protocol_error_rate=0.002` (0.2%):
+failed replies, timeout/TKO outcomes and local rejections divided by scheduled
+arrivals minus pacing drops. Set the budget on the server; the client plan
+carries it to every client. `0` requires zero errors.
 
 ```bash
-export SERVER_HOST=2001:db8::10  # replace with the server's reachable IPv6 address
-export ADMIN_PORT=11213
-
-SERVER_PARAMS="$(
-  jq -c \
-    --argjson admin_port "$ADMIN_PORT" \
-    --argjson num_clients "$TOTAL_CLIENT_PROCESSES" \
-    '. + {admin_port: $admin_port, num_clients: $num_clients}' \
-    <<<"$PARAMS"
-)"
-CLIENT_PARAMS="$(
-  jq -c \
-    --arg server_host "$SERVER_HOST" \
-    --argjson admin_port "$ADMIN_PORT" \
-    '. + {server_host: $server_host, admin_port: $admin_port}' \
-    <<<"$PARAMS"
-)"
+./benchpress run ucache_bench_memory -r server -k perf \
+  -i '{"max_protocol_error_rate":0.001}'
+python3 packages/ucache_bench/run.py server --autosize=1 --server-warmup=1 \
+  --max-protocol-error-rate=0.001 --real
 ```
 
-`num_clients` is the total number of client **processes**, not physical hosts.
-The same nonzero administration port must be present in the server and every
-client parameter object when process ramping is enabled.
+Pacing drops remain reported. A client is flagged as saturated above a 0.1%
+pacing-drop rate, but this flag does not reject a measurement. Latency
+percentiles are reported without an acceptance SLA.
 
-Before starting the blocking server role, persist the generated client JSON and
-process count, then copy both files to every reported client host using the same
-mechanism you use to deploy the benchmark:
+Accept a calibrated experiment only when every server completes its full window,
+all clients finish with conserved request accounting, CPU meets its acceptance
+band, GET hit ratio lies within 82–86%, and reliability meets the configured
+budget. These campaign gates require the server and client artifacts together;
+a parsed server JSON alone is insufficient. Fixed-QPS runs omit the CPU gate.
+
+The server flushes counters and `BENCHMARK_MEASUREMENT_COMPLETE` before teardown.
+`server-result.json` separates measurement completion from native shutdown
+status. A nonzero shutdown after a complete measurement is a warning; incomplete
+windows and failures before teardown remain failures. Clients must still finish
+and conserve accounting. `THRIFT_SHUTDOWN_COMPLETE` reports successful drain time.
+
+The server's `benchmark_metrics_<id>` contains normal metrics/system specs,
+`server-result.json` and `breakdown.csv`. The latter marks the exact
+`main_benchmark` interval for PerfPub:
 
 ```bash
-printf '%s\n' "$CLIENT_PARAMS" >ucache-client-params.json
-printf '%s\n' "$PROCESSES_PER_HOST" >ucache-processes-per-host
+./perfpub --dir benchmark_metrics_<id>
 ```
 
-### 3. Start the server role
+Do not pass `--last-secs` or `--skip-last-secs` when using the emitted window.
+Preserve `benchmarks/ucache_bench/runtime_configuration.json` and each client's
+`client_run_<id>` directory, including logs, plan, `cpu-affinity.json` and
+`client-health.json`, alongside server artifacts.
 
-Start the server first. Use `-k perf` when server telemetry is needed for
-calibration and acceptance:
+## Placement and advanced controls
 
-```bash
-./benchpress_cli.py run ucache_bench_memory -r server \
-  -i "$SERVER_PARAMS" -k perf
-```
+Memory sizing includes visible local and CXL memory subject to cgroup limits.
+NUMA interleave defaults on when multiple memory nodes exist; override
+`server_numa_interleave` explicitly for placement experiments. Disabling
+interleave does not prohibit CXL allocation. The default request path enables
+production features, fibers and reply compression, with simulated downstream
+I/O disabled.
 
-### 4. Start every client process
+`nic_channel_ratio=1.0` requests channels from the allowed CPU count, clamps to
+the NIC maximum and rounds down to a power of two. Setup reports RSS distribution,
+uses a host lock and skips already-matching channel counts. IRQ CPUs are balanced
+across all allowed NUMA nodes and L3 groups, using physical cores before siblings.
+`affinitize_iolocal_cores=1` restricts placement to the NIC-local node. Missing
+tools and setup failures produce warnings and do not terminate the benchmark.
+Channel, IRQ affinity and XPS changes persist after the run.
 
-On every reported client host, configure `PROCESSES_PER_HOST` local IPv6
-addresses: its primary address plus the `num_source_ips` additional addresses
-requested by the autosizer. Write those addresses, one per line, to
-`ucache-client-source-ips.txt`. Then run this block on every client host at
-approximately the same time:
+Runtime clients configure the NIC once per host. Client processes receive even
+shares of the allowed physical cores, with SMT siblings kept together and
+ordering by NUMA node/L3 group. `client_cpu_affinity=0` disables partitioning;
+`taskset` constrains the CPU pool available to the launcher.
 
-```bash
-CLIENT_PARAMS="$(<ucache-client-params.json)"
-PROCESSES_PER_HOST="$(<ucache-processes-per-host)"
-mapfile -t CLIENT_SOURCE_IPS <ucache-client-source-ips.txt
+`autosize.sh` remains an offline inspection tool. Explicit launches with
+`autosize=0` and fixed-duration client warmup with `server_warmup=0` remain
+available; custom profiles must then exist on clients too. Client-side automatic
+hit-ratio tuning has been replaced by server population.
 
-if ((${#CLIENT_SOURCE_IPS[@]} < PROCESSES_PER_HOST)); then
-  echo "not enough configured client source addresses" >&2
-  exit 1
-fi
-
-BIND_SOURCE="$PWD/benchmarks/ucache_bench/client/bind_source.so"
-run_clients() {
-  local -a pids=()
-  local i pid client_status=0
-
-  for ((i = 0; i < PROCESSES_PER_HOST; ++i)); do
-    (
-      LD_PRELOAD="$BIND_SOURCE" \
-      BIND_ADDRESS="${CLIENT_SOURCE_IPS[$i]}" \
-        ./benchpress_cli.py run ucache_bench_memory -r client \
-          -i "$CLIENT_PARAMS"
-    ) >"ucache-client-$i.log" 2>&1 &
-    pids+=("$!")
-  done
-
-  for pid in "${pids[@]}"; do
-    wait "$pid" || client_status=1
-  done
-  return "$client_status"
-}
-run_clients
-```
-
-Each invocation starts one client process, and `open_loop_qps` is already a
-per-process rate. Do not divide it again. The source addresses must already be
-configured on that client host. The shipped interposer also accepts a
-comma-separated `BIND_ADDRESSES` pool, but neither Benchpress nor `run.py`
-enables source-address binding automatically. The administration protocol
-coordinates the process ramp and shared measurement boundary across hosts.
-Keep the uniquely named `ucache-client-<index>.log` files: concurrent clients
-share the package-local `client_output.log`, so that file alone is not reliable
-per-process evidence.
-
-### 5. Calibrate QPS
-
-Measure server CPU and generator health at each aggregate-QPS point. Scale the
-next point by `target_cpu / observed_cpu`, bounded to `[0.67x, 1.50x]` per step.
-Continue until points bracket 60% CPU for production or 80% for extreme, then
-interpolate or bisect. Stop and report the target as unattainable if client CPU,
-dropped arrivals, timeouts, or protocol errors become limiting first.
-
-The package does not require a particular cluster scheduler. Another launcher
-is valid if it preserves the generated host count, process count, proxy count,
-connections, per-process QPS, and coordination parameters.
-
-## Hardware sizing model
-
-Let `M` be usable memory in MiB and `P` be physical cores. The principal rules
-are:
-
-```text
-reserve_mib = min(32768, floor(M / 2))
-cache_mib = floor_to_64(min(0.75 * (M - reserve_mib), 1048576))
-
-production_processes = min(64, max(16, round_up_4(P / 8)))
-extreme_processes = min(64, round_up_8(max(16, P / 6)))
-production_client_hosts = 1
-extreme_client_hosts = ceil(extreme_processes / 8)
-```
-
-Cache sizing reserves memory for the operating system, allocator, network
-stack, and benchmark overhead, while the 1 TiB ceiling bounds the working set.
-Process counts provide enough independent open-loop pacers without letting
-client scheduling overhead dominate.
-
-Proxy fanout uses physical cores, SMT state, and usable memory. It is rounded to
-a multiple of four and bounded between 4 and 80. Connection demand uses:
-
-```text
-destinations_per_process = min(13250, 11000 + 64 * P)
-target_total_connections =
-    min(220000, max_variant_processes * destinations_per_process)
-```
-
-The total is rounded up to each variant's process-and-proxy quantum. Controlled
-A/B testing showed that forcing every system to the connection cap can change
-protocol behavior, so the generated topology retains the lower hardware-scaled
-target when appropriate.
-
-NUMA interleave is enabled only when hardware detection finds more than one
-memory-bearing NUMA node. The remaining server-resource, proxy, connection,
-workload, and calibration formulas are documented in
-[SIZING.md](SIZING.md).
-
-## Runtime contract
-
-Generated parameters and the job defaults enable production request-path
-overhead and reply compression (`production_features=1`,
-`zstd_compress_pct=100`) and disable simulated downstream I/O
-(`io_latency_us=0`). Keep these values when comparing with published results.
-
-Generated open-loop configurations use:
-
-- 60 seconds for connection activation;
-- 64 seconds for the coordinated process ramp;
-- 60 seconds for full-load stabilization;
-- 720 seconds of adaptive warmup;
-- one exact 240-second measurement window.
-
-Ramp and stabilization traffic are outside the measurement window. The client
-keeps one scheduled arrival per wire RPC, disables miss refill by default, and
-paces arrivals independently of completions. Accepted callbacks must drain
-within a bounded deadline before results are valid.
-
-Aggregate QPS is calibrated toward 60% server CPU for production and 80% for
-extreme. The initial rate can be estimated from logical CPUs and baseline
-latency; subsequent points adjust QPS by the ratio of target to observed CPU,
-with bounded step sizes. Do not infer server capacity from the hardware model
-alone.
-
-## Result reporting and acceptance
-
-Benchpress prints a JSON summary and stores run artifacts under the normal
-`benchmark_metrics_<run_id>` directory. The parser exposes delivered `qps`,
-duration, GET/SET counts and errors, hit ratio, latency percentiles, and warmup
-summary fields when present.
-
-Strict acceptance also uses evidence that is not promoted into the JSON summary:
-the uniquely redirected per-process Benchpress logs for generator drops,
-timeout/TKO replies, local rejections, callback draining, and accounting; the
-server's `MEASUREMENT_WINDOW` line for exact wall-clock boundaries; and server telemetry
-for CPU and microarchitecture behavior. Run the server role with `-k perf` or
-collect equivalent telemetry, then slice it to the emitted measurement window.
-
-Accept a result only when all of the following hold:
-
-- the exact 240-second measurement window completed;
-- delivered QPS reached the calibrated target;
-- protocol errors, timeout/TKO replies, and local rejections are zero;
-- request accounting is conserved and accepted callbacks drained cleanly;
-- late-plus-cap drops are below 0.1%;
-- externally measured server CPU is within five percentage points of 60% for
-  production or 80% for extreme;
-- the server was not limited by memory pressure, I/O wait, client saturation,
-  source-port exhaustion, or network placement;
-- CPU and microarchitecture behavior remain aligned with the intended workload.
-
-These conditions are an acceptance policy, not all parser-enforced gates. QPS
-alone is not sufficient evidence. Record the generated topology, cache size,
-connection count, software revision, host policy, raw validation counters, and
-exact measurement interval with every accepted result.
-
-## Local smoke and development
-
-The installer runs a localhost smoke test automatically. For a small manual
-smoke, start the server in one terminal:
-
-```bash
-./packages/ucache_bench/run.py server \
-  --port=11212 \
-  --memory-mb=1024 \
-  --hash-power=20 \
-  --rpc-io-threads=1 \
-  --real
-```
-
-Then start the client in another terminal:
-
-```bash
-./packages/ucache_bench/run.py client \
-  --server-host=127.0.0.1 \
-  --server-port=11212 \
-  --warmup-seconds=5 \
-  --duration-seconds=10 \
-  --key-count=10000 \
-  --num-proxies=1 \
-  --num-threads=1 \
-  --real
-```
-
-The wrapper checks binary presence, child exit status, positive operations, and
-basic accounting. It does not enforce every benchmark-acceptance condition;
-inspect the raw client summary and server telemetry before accepting a result.
-
-## Source build against existing dependencies
-
-When pinned dependencies are already available in a staging prefix:
-
-```bash
-cmake -S packages/ucache_bench -B /tmp/ucachebench-build \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_PREFIX_PATH=/path/to/staging \
-  -DCMAKE_MODULE_PATH=/path/to/fbcode_builder/CMake \
-  -DSTAGING_DIR=/path/to/staging \
-  -DDEPS_DIR=/path/to/dependency-sources \
-  -DTHRIFT1=/path/to/staging/bin/thrift1 \
-  -DBUILD_TESTING=ON
-cmake --build /tmp/ucachebench-build --parallel 16
-ctest --test-dir /tmp/ucachebench-build \
-  -R '^ucachebench_oss_smoke$' --output-on-failure
-cmake --install /tmp/ucachebench-build --prefix /path/to/install
-```
-
-CMake generates Thrift outputs in the build directory and does not rewrite the
-checked-out Carbon-generated sources.
-
-## Troubleshooting
-
-### Installation runs out of memory
-
-Set `NPROC` to a lower value before installation. The installer already caps
-parallelism at 16, but memory-constrained systems may require fewer jobs:
-
-```bash
-NPROC=8 ./benchpress_cli.py install -f ucache_bench_memory
-```
-
-### Clients cannot activate all connections
-
-Verify server address resolution, data and administration ports, firewall
-policy, process file-descriptor limits, and source-port availability. Keep the
-connection ramp enabled; do not accept a run that enters measurement without a
-clean stable warmup tail.
-
-### Delivered QPS is below target
-
-Check client CPU utilization, open-loop late/cap drops, network throughput,
-source-port pressure, and per-process load balance. Lower the calibration point
-or add the client hosts prescribed by the extreme topology rather than
-extrapolating server capacity.
-
-### Server CPU or microarchitecture behavior is unstable
-
-Use dedicated hosts and a consistent CPU-frequency, turbo, NUMA, and interrupt
-policy. Confirm that ramp, stabilization, warmup, and measurement intervals are
-not mixed when collecting telemetry.
-
-## Additional cache modes
-
-The released reference workload is the memory-only `ucache_bench_memory` job.
-For information about CacheLib memory and Navy configuration concepts, see
-[CACHE_MODES.md](CACHE_MODES.md); those concepts do not define additional
-supported UCacheBench jobs.
+Control-plane transport failures retry up to five times with fresh connections
+and delays of 1, 2, 4, 8 and 10 seconds. Application errors remain terminal.
+Lifecycle reports and token-based assignments are idempotent, preventing a lost
+reply from consuming another assignment.

@@ -1,105 +1,102 @@
-# UCacheBench hardware sizing
+<!--
+Copyright (c) Meta Platforms, Inc. and affiliates.
 
-`autosize` derives a runnable topology from affinity-visible CPU topology and
-usable memory. It does not predict server capacity. Offered load must come from
-an explicit measurement or from a latency-based seed followed by measurement.
+This source code is licensed under the MIT license found in the
+LICENSE file in the root directory of this source tree.
+-->
+# UCacheBench sizing
 
-```bash
-export AGGREGATE_QPS=1000000  # replace with the measured aggregate QPS
-./packages/ucache_bench/autosize.sh \
-  --variant production \
-  --aggregate-qps "$AGGREGATE_QPS" \
-  --params-only
-```
+`ucache_bench_memory` resolves resource placeholders at runtime. Server
+population then measures resident capacity and determines GET/SET ranges;
+there is no manual key-range tuning step. [README.md](README.md) describes
+execution, calibration, validation and artifact collection.
 
-Without `--params-only`, the tool emits diagnostics plus an
-orchestration-neutral `benchmark_params` object. With `--params-only`, it emits
-only that object. Callers may map the reported process and host counts to any
-launcher that preserves the topology.
+## Hardware and cache budget
 
-## Inputs and notation
+Let `L` be affinity-visible logical CPUs, `P` distinct visible physical cores,
+and `M` usable memory in MiB. Detection groups thread siblings for `P` and takes
+the minimum of `MemTotal` and all finite cgroup-v2 `memory.max`/`memory.high`
+limits through the current cgroup's ancestors. `M` includes local DRAM and CXL.
+At least 4 GiB of usable memory is required.
 
-The inputs are:
-
-- affinity-visible logical CPUs `L`;
-- distinct physical cores `P`, found from visible thread-sibling groups;
-- usable memory `M` in MiB;
-- load variant `production` or `extreme`.
-
-Usable memory is the minimum of `MemTotal` and every finite `memory.max` or
-`memory.high` limit from the current cgroup v2 path through its ancestors.
-Explicit `--logical-cpus`, `--physical-cores`, and `--memory-mib` values override
-detection.
-
-SMT is substantial when:
+`floor_to_q(x)` rounds down to a multiple of `q`; `round_up_q(x)` rounds up.
+`round_nearest_q(x)` uses half-up rounding. `clamp(a,b,x)` bounds `x` to `[a,b]`.
 
 ```text
-L - P >= 0.5 * P
-```
-
-The diagnostic effective-core value discounts sibling threads:
-
-```text
-E = P + 0.25 * min(P, L - P)
-```
-
-`E` is reported for comparison only. Server RPC I/O threads use all visible
-logical CPUs: `rpc_io_threads = L`.
-
-The formulas below use `clamp(low, high, value)`, which returns `low` when
-`value` is below the lower bound, `high` when it is above the upper bound, and
-`value` otherwise. `floor_to_q`, `round_up_q`, and half-up
-`round_nearest_q` round to a multiple of `q` in their usual directions.
-
-The cache and connection coefficients are workload-level calibration constants.
-They are applied uniformly to all machines; only detected topology and usable
-memory select an output.
-
-## Cache and server resources
-
-Cache sizing uses TaoBench's 75% memory rule after a fixed operating-system and
-benchmark allowance:
-
-```text
-base_reserve_mib = min(32768, floor(M / 2))
-cache_mib = floor_to_64(min(0.75 * (M - base_reserve_mib), 1048576))
-key_count = floor(cache_mib * 1048576 / average_item_bytes)
-```
-
-The reserve reaches 32 GiB on machines with at least 64 GiB and is half of
-visible memory on smaller machines. Applying the 75% factor after that reserve
-leaves additional proportional headroom for allocator and per-item metadata.
-The cache remains capped at 1 TiB, and `average_item_bytes` defaults to `1024`.
-The model requires at least 4 GiB of usable memory. Cache sizing does not depend
-on SMT.
-
-Hash power depends only on cache capacity:
-
-```text
-cache_mib <=  64 * 1024  -> hash_power = 28
-cache_mib <= 256 * 1024  -> hash_power = 29
-cache_mib <= 512 * 1024  -> hash_power = 30
-otherwise                -> hash_power = 31
-```
-
-The following values are workload constants rather than hardware profiles:
-
-```text
+reserve_mib = min(32768, floor(M / 2))
+cache_mib = floor_to_64(min(0.75 * (M - reserve_mib), 1048576))
+rpc_io_threads = L
 rpc_num_acceptor_threads = 4
 rpc_num_cpu_worker_threads = 1
-server_numa_interleave = 1 if NUMA memory nodes > 1, otherwise 0
 hashtable_lock_power = 24
 cachelib_num_shards = 524288
 ```
 
-NUMA interleave is enabled from detected topology rather than platform identity.
-It is used only when more than one NUMA node has memory, preventing a large
-cache from exhausting one node while other allowed nodes remain idle.
+The cache is capped at 1 TiB. Positive `memory_mb`, `hash_power` and
+`rpc_io_threads` overrides win over automatic values; overriding memory also
+recomputes automatic hash power. Hash power depends on cache capacity:
+
+| Cache MiB | Hash power |
+|---|---:|
+| ≤65,536 | 28 |
+| ≤262,144 | 29 |
+| ≤524,288 | 30 |
+| Larger | 31 |
+
+NUMA interleave resolves to 1 when multiple memory nodes exist and 0 otherwise;
+`server_numa_interleave` overrides it. CPU limits do not proportionally reduce
+`M`: multi-instance launchers must divide memory explicitly as well as CPUs.
+
+## Resident capacity and hit-ratio sizing
+
+The memory job defaults to `server_warmup=1`, `population_fill_fraction=0.99`
+and `population_workers=16`. Each server plans a consecutive numbered key range
+against its pool's usable slabs. Object sizes are deterministic samples from
+`traffic_dist.json` by default, or the selected `distribution_config`.
+
+For key `k`, let `v(k)` be its sampled value size, `o(k)` the required CacheLib
+item/key overhead, `a(k)` the smallest allocation class fitting `o(k)+v(k)`,
+`S` the slab size, and `n_j` the planned items in class `a_j`:
+
+```text
+slots_per_slab_j = floor(S / a_j)
+slabs_j = ceil(n_j / slots_per_slab_j)
+max_slabs = floor(pool_usable_bytes * population_fill_fraction / S)
+sum(slabs_j) <= max_slabs
+```
+
+Planning stops when adding the next consecutive key would exceed this slab
+budget. Parallel insertion must preserve every planned key without evictions
+before readiness. This handles keys, metadata, allocation rounding and
+per-class slab fragmentation directly, rather than applying a payload-only
+correction factor. The fill fraction leaves room for replacement SETs.
+
+Let `K` be the verified resident key count, `b` its starting key, and `h` the
+desired GET hit ratio, default 0.84:
+
+```text
+SET range: [b, b + K - 1]
+GET count: G = ceil(K / h)
+GET range: [b, b + G - 1]
+expected GET hit ratio = K / G
+```
+
+GETs sample uniformly across `G`; SETs update only resident keys. Value size is
+stable for a given key, and miss refills remain disabled. Every instance
+reports its own range through the Thrift control plane. Clients wait for all
+expected instances and fetch those ranges and the distribution from the server.
+The ratio is conditional on GET outcomes: hits divided by hits plus misses,
+not GET hits divided by all operations.
+
+`key_count` and `key_range_factor` do not control populated-mode ranges.
+The observed measurement hit ratio must still pass validation; reply failures,
+evictions or a changed workload can invalidate the expected ratio. Population
+currently supports DRAM-only caches and uniform selection without miss refills.
 
 ## Client processes and hosts
 
-Let `T` be total client processes, `H` client hosts, and `R` processes per host.
-Process counts are bounded to avoid unhelpful scheduler fanout:
+Let `T` be total processes, `H` client hosts, `R` processes per host and `N`
+proxies per process. Default process sizing is:
 
 ```text
 production:
@@ -113,182 +110,112 @@ extreme:
   H = ceil(T / 8)
 ```
 
-The output maps these values to:
+Runtime overrides `num_client_hosts`, `client_processes` and `client_proxies`
+are honored; total processes round up to divide evenly across hosts. Increasing
+hosts while retaining the total process count spreads the same load generators
+across more CPU/network resources. Hardware sizing does not predict client
+headroom: inspect per-process masks and pacing statistics.
+
+SMT is substantial when `L-P >= 0.5*P`. Proxy count retains the production
+connection model:
 
 ```text
-num_client_hosts = H
-num_source_ips = R - 1
-total client processes = H * (num_source_ips + 1)
-```
-
-Production uses one physical client by construction. Representative high-core,
-substantial-SMT topology tests lock down the process, proxy, and host equations.
-They do not constitute hardware acceptance: a full run is still required to
-prove that one physical client can deliver the calibrated QPS without errors or
-drops because the autosizer never predicts load-generator headroom.
-
-When several processes share a host, each process needs a distinct source
-address if one address cannot provide the required destination count.
-
-## Proxy scheduler fanout
-
-Let `N` be proxies per process. The equation retains the hardware scheduling
-regimes from the accepted cross-platform campaign:
-
-```text
-no substantial SMT:
-  requested = max(20, P / 4)
-
-substantial SMT and M >= 512 * 1024:
-  production requested = P / 5
-  extreme requested = P / 2
-
-other substantial SMT and P >= 64:
-  requested = 0.68 * P
-
-other substantial SMT:
-  requested = max(20, 0.75 * P)
+without substantial SMT:       requested = max(20, P / 4)
+substantial SMT, M >= 512 GiB:
+  production:                 requested = P / 5
+  extreme:                    requested = P / 2
+other substantial SMT, P >=64: requested = 0.68 * P
+other substantial SMT:        requested = max(20, 0.75 * P)
 
 N = clamp(4, 80, round_nearest_4(requested))
 ```
 
-These branches represent client scheduler regimes rather than server capacity:
-non-SMT, memory-rich high-core SMT, other high-core SMT, and smaller SMT. They
-preserve the previously validated traffic shapes without platform identity or a
-stored sizing profile. Offered QPS and connection count remain independently
-calibrated and bounded.
+The GiB threshold above is 524,288 MiB. Client processes divide the launcher's
+allowed physical cores evenly, keeping each core's SMT siblings together.
+Masks are ordered by NUMA node and L3 group and saved in `cpu-affinity.json`.
+A small client may give some processes fewer cores; whole-host headroom alone
+cannot rule out individual process saturation.
 
-## Connections
+## Connection budget
 
-Connections remain hardware-scaled because controlled A/B testing showed that
-forcing a fixed 220,000 changed protocol behavior. The equation is bounded and
-shared by both variants:
+Let `T_max` be the larger of the two presets' default total process counts.
+For each preset `v`:
 
 ```text
-T_max = max(T_production, T_extreme)
 destinations_per_process = min(13250, 11000 + 64 * P)
 target_connections = min(220000, T_max * destinations_per_process)
-
 Q_v = T_v * N_v
-total_connections_v = round_up_to_Q_v(target_connections)
-variant_max_v = Q_v * floor(32768 / N_v)
+total_connections_v = round_up_Q_v(target_connections)
+maximum_connections_v = Q_v * floor(32768 / N_v)
 additional_fanout_v = total_connections_v / Q_v - 1
 ```
 
-Rounding preserves integral fanout and never exceeds 32,768 destinations per
-process. Sizing fails if a topology cannot represent the aligned target.
+The aligned connection budget must fit the per-process 32,768-destination
+limit. Runtime `total_connections` overrides use the same alignment and limit.
+Each client process uses a separate temporary IPv6 source address to avoid
+exhausting one address's ephemeral ports.
 
-## Workload defaults
+## Load and measurement defaults
 
-These settings define benchmark semantics and do not vary with hardware:
+Hardware sizing supplies a starting rate, not a capacity prediction. Runtime
+starts at 10,000 logical QPS per server physical core unless `aggregate_qps`
+overrides it. The per-process rate is at least the proxy count. Calibration uses
+delivered QPS and CPU feedback after population and connection/process ramp;
+see README for exact bands, error handling and fixed-QPS mode.
 
-```text
-num_threads = 8
-max_inflight = 150
-warmup_max_inflight = 32
-warmup_seconds = 720
-duration_seconds = 240
-timeout_seconds = 2400
-connection_ramp_seconds = 60
-open_loop_refill_on_miss = 0
-min_alloc_size = 64
-enable_fibers = 1
-enable_random_source_ip = 1
-use_same_thread_client = 1
-use_distribution = 1
-distribution_config = "./packages/ucache_bench/traffic_dist.json"
+| Parameter | Default |
+|---|---:|
+| Client workers per process | 8 |
+| Connection activation | 60 seconds |
+| Process ramp | 64 seconds |
+| Full-load stabilization | 60 seconds |
+| Calibration sample / maximum samples | 60 seconds / 10 |
+| Measurement window | 240 seconds |
+| Warmup/readiness time budget | 3,600 seconds |
+| Per-proxy outstanding limit | 8,192 |
+| Pacing lateness limit | 500,000 μs |
+| Failures until TKO | 12 |
+| GET-miss refills | Disabled |
+| Reliability budget | 0.2% of attempted arrivals |
+
+The request path enables fibers, production features and reply compression
+(`zstd_compress_pct=100`, level 1), disables downstream I/O
+(`io_latency_us=0`), and uses `rpc_socket_max_reads_per_event=16`.
+NIC setup defaults to `nic_channel_ratio=1.0`, balances IRQ handling across all
+allowed NUMA/L3 groups, and reports setup failures as nonfatal warnings.
+
+Pacing drops and client saturation are statistics, not acceptance gates.
+Latency is reported without an SLA. Production calibrates at 49.5–50.5% server
+process CPU and accepts 49–52%; fixed-QPS runs bypass both CPU checks.
+
+## Offline inspection and explicit launches
+
+`autosize.sh` remains available for inspecting sizing without launching a job:
+
+```bash
+./packages/ucache_bench/autosize.sh --variant production --aggregate-qps 1000000 --params-only
 ```
 
-The server request path uses the same fixed settings as the accepted
-cross-platform campaign:
+It uses the same resource/client topology model. Without a supplied rate,
+`--params-only` refuses to emit a runnable completion-driven configuration.
+`--baseline-latency-us` supplies a deliberately low seed:
 
 ```text
-production_features = 1
-zstd_compress_pct = 100
-zstd_level = 1
-io_latency_us = 0
-rpc_socket_max_reads_per_event = 16
-lru_rebalance_interval_sec = 1
-lru_rebalancing_hits_min_age_sec = 60
-lru_rebalancing_hits_max_age_sec = 7200
+seed_qps = max(1, floor(0.10 * L * 1000000 / latency_us))
 ```
 
-The `ucache_bench_memory` job uses the same values as its defaults, so a run
-that passes only the sizing-dependent parameters still exercises the
-validated request path.
-
-Open-loop protection uses fixed workload bounds rather than a hardware profile:
+Offline or `server_warmup=0` explicit launches estimate a key range from payload
+size instead of measuring resident capacity:
 
 ```text
-production: open_loop_max_outstanding = 8192
-extreme:    open_loop_max_outstanding = 8192
-both:       open_loop_max_lateness_us = 500000
-            failures_until_tko = 12
+estimated_key_count = max(1, floor(cache_mib * 1048576
+                                  * key_range_factor
+                                  / average_item_bytes / target_hit_ratio))
 ```
 
-One open-loop arrival remains one wire RPC, fiber request handling remains
-enabled, and the packaged workload distribution is used. Connection activation
-spreads each proxy's destination scan over 60 seconds so 16 processes do not
-synchronize a 200K-connection accept storm on fresh hosts. Warmup admits at most
-32 physical requests per worker/client, retaining each slot until its Carbon
-callback exits; with the default eight workers this bounds the process to 256
-warmup requests. Startup connection recovery may report transient errors, so
-acceptance requires the final `min(60 seconds, warmup duration)` tail to be
-error-free rather than the entire connection-establishment interval. Measurement
-uses the separate 8,192-request per-proxy cap; the 500 ms lateness bound allows
-brief scheduler recovery while that cap remains the hard pressure limit.
-Generator late/cap drops are acceptable only while their combined rate remains
-below 0.1%, the built-in `generator_limited=false` criterion; protocol errors,
-timeouts, local rejections, and accounting violations remain zero-tolerance.
-Open-loop requests do not allocate a second
-response-timeout timer for every RPC. Latency percentiles use deterministic
-priority sampling over every completed request, capped at 16,384 samples per
-process. Cache-line-isolated workers retain their candidates without
-synchronization, and the process keeps the globally lowest priorities, preserving full-window,
-request-proportional pseudorandom sampling without a shared hot-path lock. At each phase boundary, logical waiters
-are cancelled and accepted mcrouter callbacks drain for up to
-`physical_drain_timeout_seconds` before measurement proceeds or results are
-reported. Boundary cancellation is lifecycle accounting, not a warmup error;
-actual dispatch failures, reply errors, and timeouts remain counted.
-Process-ramped coordinated runs emit a machine-readable `MEASUREMENT_WINDOW`
-line with the actual server-side wall-clock start/end nanoseconds so host
-telemetry can be sliced to the same measurement interval. Completion-driven
-mode retains its per-request timeout. When sizing has a resolved open-loop QPS,
-it also emits a 64-second process ramp followed by 60 seconds at full mixed
-load before the measurement boundary. The process ramp spreads client starts;
-the stabilization interval lets connection buffers and host memory reach steady
-state after the last process joins. Both intervals are excluded from reported
-counters, so the exact 240-second measurement window, total connections, and
-steady-state offered-QPS semantics are unchanged. Calibration-only output with
-no resolved QPS omits `open_loop_qps`, `process_ramp_seconds`, and
-`full_load_stabilization_seconds`.
-
-## Offered-load calibration
-
-`--aggregate-qps` supplies a measured aggregate open-loop rate. It is divided
-evenly across client processes and must be at least the process count. Without
-it, `open_loop_qps` is omitted and the full JSON reports
-`calibration.required=true`. `--params-only` fails in that state so a runnable
-configuration cannot silently become completion-driven.
-
-If only `--baseline-latency-us` is present, the tool emits this deliberately low
-seed:
-
-```text
-seed_qps = max(1, floor(0.10 * rpc_io_threads * 1000000 / latency_us))
-```
-
-A latency seed still reports `calibration.required=true`. It is a safe first
-point, not a capacity estimate.
-
-Calibrate with an exponential bracket followed by interpolation or bisection:
-
-1. Run the seed and verify positive delivered operations, zero protocol errors,
-   and generator headroom.
-2. Call `next_qps(current_qps, observed_cpu, target_cpu)`. It scales by
-   `target_cpu / observed_cpu`, bounded to `[0.67x, 1.50x]` per step.
-3. Continue until measurements bracket the target CPU, then interpolate between
-   the bracket points and use bisection when measurements are noisy.
-4. Stop and report `unattainable` if client CPU, dropped arrivals, timeouts, or
-   protocol errors become limiting first. Do not extrapolate a capacity value
-   past that point.
+`average_item_bytes` comes from `set_value_size_avg` in the selected profile;
+`key_range_factor` defaults to 0.90 and must lie in `(0,1]`. Positive `key_count`
+overrides the runtime estimate. This formula excludes key/metadata storage and
+allocation rounding, so it does not guarantee the hit ratio. Explicit client
+warmup is fixed-duration; the superseded adaptive client warmup and key-range
+coordination protocol are removed. Use server population for production runs.
