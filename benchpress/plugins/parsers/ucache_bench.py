@@ -1,9 +1,10 @@
-# pyre-strict
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 #
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 
+import json
+import math
 import re
 from typing import Any, Dict, List
 
@@ -96,8 +97,42 @@ class UcacheBenchParser(Parser):
             if benchmark_metrics:
                 metrics.update(benchmark_metrics)
 
+        calibration = re.search(r"CALIBRATION_RESULT ([^\n]+)", output)
+        if calibration:
+            values = dict(part.split("=", 1) for part in calibration.group(1).split())
+            metrics["calibration"] = {
+                "criterion": values["criterion"],
+                "target_cpu": float(values["target_cpu"]),
+                "logical_offered_qps": int(values["logical_qps"]),
+                "target_reached": values["target_reached"] == "true",
+                "client_saturation_seen": values["client_saturation_seen"] == "true",
+            }
+        host_health = re.search(r"CLIENT_HOST_HEALTH ([^\n]+)", output)
+        if host_health:
+            metrics["client_health"] = json.loads(host_health.group(1))
+
+        acceptance = re.search(r"CPU_ACCEPTANCE_RESULT ([^\n]+)", output)
+        if acceptance:
+            values = dict(part.split("=", 1) for part in acceptance.group(1).split())
+            cpu = float(values["cpu"])
+            metrics["cpu_acceptance"] = {
+                "criterion": values["criterion"],
+                "cpu_percent": cpu * 100 if math.isfinite(cpu) else None,
+                "min_cpu_percent": float(values["min_cpu"]) * 100,
+                "max_cpu_percent": float(values["max_cpu"]) * 100,
+                "required": values["required"] == "true",
+                "in_range": values["in_range"] == "true",
+                "passed": values["passed"] == "true",
+            }
+
         # Add exit code
         metrics["exit_code"] = returncode
+        outcome = re.search(r"^SERVER_MEASUREMENT_RESULT ([^\n]+)$", output, re.M)
+        if outcome:
+            result = json.loads(outcome[1])
+            metrics["measurement_complete"] = result["measurement_complete"]
+            metrics["measurement_window"] = result["measurement_window"]
+            metrics["shutdown"] = result["shutdown"]
 
         return metrics
 

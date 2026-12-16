@@ -8,6 +8,8 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -17,6 +19,71 @@
 namespace facebook::ucachebench {
 
 constexpr uint32_t kMeasurementStartGuardSeconds = 10;
+
+struct CalibrationOptions {
+  double targetCpu{0};
+  uint32_t cpuCount{1};
+  uint64_t initialQps{1};
+  uint32_t intervalSeconds{60};
+  uint32_t maxSteps{10};
+  double tolerance{0.01};
+  std::string clientPlan;
+  bool hostCpu{false};
+  double maxProtocolErrorRate{0.002};
+  double acceptanceTargetCpu{0};
+  bool acceptanceRequired{false};
+  double acceptanceMaxCpu{0};
+};
+
+struct CalibrationHealth {
+  uint64_t scheduled{0};
+  uint64_t dropped{0};
+  uint64_t errors{0};
+  uint64_t delivered{0};
+  uint64_t sampleTimeNs{0};
+};
+
+using CalibrationSnapshot = std::map<int32_t, CalibrationHealth>;
+
+uint64_t calibratedQps(double deliveredQps, double observed, double target);
+
+struct CpuTimes {
+  uint64_t total{0};
+  uint64_t busy{0};
+};
+
+CpuTimes parseCpuTimes(const std::string& line);
+uint64_t boundCalibrationQps(uint64_t proposed, uint64_t failedUpper);
+
+struct CalibrationObservation {
+  double processCpu{0};
+  double hostCpu{0};
+  CalibrationHealth health;
+  double deliveredQps{0};
+};
+
+CalibrationObservation calibrationObservation(
+    double processCpu,
+    double hostCpu,
+    const CalibrationSnapshot& before,
+    const CalibrationSnapshot& after);
+
+bool calibrationHealthy(
+    const CalibrationObservation& observation,
+    double maxProtocolErrorRate = 0.002);
+
+bool calibrationCpuInRange(double cpu, const CalibrationOptions& options);
+bool measurementCpuInRange(double cpu, double minCpu, double maxCpu);
+bool calibrationTargetReached(
+    const CalibrationObservation& previous,
+    const CalibrationObservation& current,
+    const CalibrationOptions& options);
+
+struct ValidatedCalibrationRate {
+  uint64_t qps{0};
+  bool targetReached{false};
+  bool clientSaturated{false};
+};
 
 constexpr uint32_t measurementStartDelaySeconds(
     uint32_t fullLoadStabilizationSeconds) {
@@ -90,7 +157,8 @@ class UcacheBenchAdminServer {
       uint32_t numExpectedClients,
       uint32_t timeoutSeconds,
       uint32_t processRampSeconds = 0,
-      uint32_t fullLoadStabilizationSeconds = 0);
+      uint32_t fullLoadStabilizationSeconds = 0,
+      CalibrationOptions calibration = {});
 
   ~UcacheBenchAdminServer();
 
@@ -182,6 +250,12 @@ class UcacheBenchAdminServer {
   uint32_t timeoutSeconds_;
   uint32_t processRampSeconds_;
   uint32_t fullLoadStabilizationSeconds_;
+  CalibrationOptions calibration_;
+  std::thread calibrationThread_;
+  std::mutex calibrationMutex_;
+  std::condition_variable calibrationCv_;
+  uint32_t calibrationEpoch_{0};
+  std::map<int32_t, CalibrationHealth> calibrationHealth_;
   std::atomic<uint32_t> measurementDurationSeconds_{0};
 
   // Phase tracking
@@ -202,6 +276,7 @@ class UcacheBenchAdminServer {
   std::atomic<bool> measurementSchedulePublished_{false};
   std::atomic<bool> measurementCompletionStarted_{false};
   std::atomic<bool> measurementComplete_{false};
+  std::atomic<bool> measurementCpuPassed_{true};
   int32_t nextClientId_{1};
 
   // Connected client sockets for broadcasting
@@ -260,6 +335,24 @@ class UcacheBenchAdminServer {
   void transitionToMeasurementComplete();
   void transitionToFinished();
   void measurementLoop();
+  void reportCpuAcceptance(double processCpu, double hostCpu);
+  void calibrationLoop();
+  bool waitCalibrationSeconds(uint32_t seconds);
+  CalibrationObservation observeCalibration(
+      uint64_t qps,
+      uint32_t settleSeconds);
+  double calibrationCpu(const CalibrationObservation& observation) const;
+  void logCalibrationObservation(
+      const char* phase,
+      uint32_t step,
+      uint64_t qps,
+      const CalibrationObservation& observation) const;
+  ValidatedCalibrationRate validateCalibrationRate(uint64_t qps);
+  CalibrationSnapshot sampleCalibrationHealth();
+  std::string handleCalibrationHealth(
+      int32_t clientId,
+      uint32_t epoch,
+      CalibrationHealth health);
   void notifyPhaseChange(Phase phase);
 };
 

@@ -12,25 +12,51 @@
 #include <folly/logging/Init.h>
 #include <folly/portability/GFlags.h>
 #include <signal.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <fstream>
 #include <memory>
+#include <random>
 #include <thread>
+
+#include <thrift/lib/cpp2/server/ThriftServer.h>
 
 #include "UcacheBenchAdminServer.h"
 #include "UcacheBenchOnRequest.h"
 #include "UcacheBenchRpcServer.h"
 #include "UcacheBenchServer.h"
 #include "UcacheBenchServiceInterceptor.h"
+#include "UcacheControlHandler.h"
 #ifdef OSS_BUILD
+#include "../protocol/ControlClient.h"
 #include "UcacheBenchServerOnRequestThrift.h"
 #else
+#include "cea/chips/benchpress/packages/ucache_bench/protocol/ControlClient.h"
 #include "cea/chips/benchpress/packages/ucache_bench/protocol/gen/UcacheBenchServerOnRequestThrift.h"
 #endif
 
 DECLARE_bool(enable_fibers);
 
 DEFINE_uint32(port, 11212, "Port to listen on");
+DEFINE_bool(control_plane_only, false, "Run the Thrift control plane only");
+DEFINE_string(control_plane_host, "localhost", "Control-plane hostname");
+DEFINE_uint32(
+    control_plane_port,
+    0,
+    "Thrift control-plane port (0 = disabled)");
+DEFINE_uint32(control_plane_servers, 1, "Expected server instances");
+DEFINE_string(control_server_hostname, "", "Hostname returned to clients");
+DEFINE_uint32(control_admin_port_offset, 1, "Admin port minus data port");
+DEFINE_string(distribution_config, "", "Object-size distribution JSON");
+DEFINE_uint32(population_workers, 16, "Parallel cache population workers");
+DEFINE_double(
+    population_fill_fraction,
+    .99,
+    "Slab budget fraction for population");
 
 // Admin server flags for multi-client coordination
 DEFINE_int32(
@@ -55,6 +81,44 @@ DEFINE_uint32(
     0,
     "Keep full mixed traffic running for this many seconds after process ramp "
     "before measurement (minimum 10-second delivery guard).");
+DEFINE_double(
+    calibration_target_cpu,
+    0,
+    "CPU target in the selected scope (0 disables calibration)");
+DEFINE_double(
+    cpu_acceptance_target_cpu,
+    0,
+    "Measurement CPU lower bound (both bounds 0 use calibration target)");
+DEFINE_double(
+    cpu_acceptance_max_cpu,
+    0,
+    "Measurement CPU upper bound (0 uses lower bound plus 0.02)");
+DEFINE_bool(
+    cpu_acceptance_required,
+    true,
+    "Require measurement CPU within the acceptance band; disable for fixed QPS");
+DEFINE_bool(
+    calibration_host_cpu,
+    false,
+    "Target whole-host busy CPU including IRQs");
+DEFINE_uint32(
+    calibration_cpu_count,
+    1,
+    "Visible logical CPUs for process CPU normalization");
+DEFINE_uint64(
+    calibration_initial_qps,
+    1,
+    "Initial logical QPS per client process");
+DEFINE_uint32(
+    calibration_interval_seconds,
+    60,
+    "Seconds per calibration sample");
+DEFINE_uint32(calibration_max_steps, 10, "Maximum calibration samples");
+DEFINE_double(
+    max_protocol_error_rate,
+    0.002,
+    "Maximum total error fraction of attempted arrivals in [0, 1]");
+DEFINE_string(runtime_client_plan, "", "Encoded runtime client configuration");
 DEFINE_bool(verbose, false, "Enable verbose logging");
 DEFINE_uint32(
     stats_interval_seconds,
@@ -268,6 +332,58 @@ void setup_signal_handlers() {
   }
 }
 
+int serveControlPlane() {
+  if (FLAGS_control_plane_port == 0 || FLAGS_control_plane_port > 65535) {
+    throw std::invalid_argument("A valid control-plane port is required");
+  }
+  auto handler = std::make_shared<UcacheControlHandler>(
+      FLAGS_control_plane_servers,
+      FLAGS_control_server_hostname,
+      ObjectSizeDistribution::load(FLAGS_distribution_config),
+      UcacheControlHandler::Clock::now,
+      FLAGS_control_admin_port_offset);
+  apache::thrift::ThriftServer thrift;
+  thrift.setPort(FLAGS_control_plane_port);
+  thrift.setNumIOWorkerThreads(1);
+  thrift.setNumCPUWorkerThreads(1);
+  thrift.setInterface(handler);
+  std::atomic<bool> stop{false};
+  std::thread watcher([&]() {
+    while (!stop.load() && !shutdownRequested.load()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    if (shutdownRequested.load()) {
+      thrift.stop();
+    }
+  });
+  auto guard = folly::makeGuard([&]() {
+    stop.store(true);
+    watcher.join();
+  });
+  printf(
+      "CONTROL_PLANE_START port=%u expected_servers=%u\n",
+      FLAGS_control_plane_port,
+      FLAGS_control_plane_servers);
+  fflush(stdout);
+  thrift.serve();
+  return 0;
+}
+
+void reportResources(ControlClient& client, int64_t id) {
+  struct rusage usage{};
+  if (getrusage(RUSAGE_SELF, &usage) != 0) {
+    throw std::runtime_error("Cannot read server CPU usage");
+  }
+  std::ifstream statm("/proc/self/statm");
+  uint64_t virtualPages = 0, residentPages = 0;
+  statm >> virtualPages >> residentPages;
+  const double cpu = usage.ru_utime.tv_sec + usage.ru_stime.tv_sec +
+      (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1e6;
+  client.call("reportServerHealth", [&](auto& rpc) {
+    rpc.sync_reportServerHealth(id, cpu, residentPages * sysconf(_SC_PAGESIZE));
+  });
+}
+
 // Create configuration from command-line flags
 UcacheBenchConfig createConfigFromFlags() {
   UcacheBenchConfig config;
@@ -449,6 +565,34 @@ int main(int argc, char** argv) {
         "Error: --process_ramp_seconds requires multi-client admin coordination\n");
     return 1;
   }
+  if (!std::isfinite(FLAGS_max_protocol_error_rate) ||
+      FLAGS_max_protocol_error_rate < 0 || FLAGS_max_protocol_error_rate > 1) {
+    fprintf(stderr, "Error: --max_protocol_error_rate must be in [0, 1]\n");
+    return 1;
+  }
+  if (FLAGS_calibration_target_cpu != 0 &&
+      (FLAGS_calibration_target_cpu <= 0 || FLAGS_calibration_target_cpu > 1 ||
+       FLAGS_calibration_cpu_count == 0 || FLAGS_calibration_initial_qps == 0 ||
+       FLAGS_calibration_interval_seconds < 5 ||
+       FLAGS_calibration_max_steps == 0 || FLAGS_process_ramp_seconds == 0)) {
+    fprintf(stderr, "Error: invalid runtime calibration settings\n");
+    return 1;
+  }
+  const auto acceptanceTargetCpu =
+      FLAGS_cpu_acceptance_target_cpu == 0 && FLAGS_cpu_acceptance_max_cpu == 0
+      ? FLAGS_calibration_target_cpu
+      : FLAGS_cpu_acceptance_target_cpu;
+  const auto acceptanceMaxCpu = FLAGS_cpu_acceptance_max_cpu == 0
+      ? std::min(1.0, acceptanceTargetCpu + 0.02)
+      : FLAGS_cpu_acceptance_max_cpu;
+  if (!std::isfinite(acceptanceTargetCpu) || acceptanceTargetCpu < 0 ||
+      !std::isfinite(acceptanceMaxCpu) || acceptanceMaxCpu > 1 ||
+      acceptanceMaxCpu < acceptanceTargetCpu ||
+      ((acceptanceTargetCpu > 0 || FLAGS_cpu_acceptance_max_cpu > 0) &&
+       (FLAGS_calibration_cpu_count == 0 || FLAGS_process_ramp_seconds == 0))) {
+    fprintf(stderr, "Error: invalid measurement CPU acceptance settings\n");
+    return 1;
+  }
   if (FLAGS_full_load_stabilization_seconds > 0 &&
       FLAGS_process_ramp_seconds == 0) {
     fprintf(
@@ -464,9 +608,52 @@ int main(int argc, char** argv) {
   }
 
   try {
+    if (FLAGS_control_plane_only) {
+      return serveControlPlane();
+    }
+    if (FLAGS_control_plane_port > 65535) {
+      throw std::invalid_argument("Invalid control-plane port");
+    }
     // Create the cache server configuration and instance first
     auto config = createConfigFromFlags();
     auto server = std::make_shared<UcacheBenchServer>(config);
+    std::unique_ptr<ControlClient> control;
+    int64_t serverId = 0;
+    std::atomic<bool> heartbeatStop{false};
+    std::atomic<bool> heartbeatFailed{false};
+    std::thread heartbeat;
+    auto heartbeatGuard = folly::makeGuard([&]() {
+      heartbeatStop.store(true);
+      if (heartbeat.joinable()) {
+        heartbeat.join();
+      }
+    });
+    if (FLAGS_control_plane_port > 0) {
+      control = std::make_unique<ControlClient>(
+          FLAGS_control_plane_host, FLAGS_control_plane_port);
+      serverId = control->call("registerServer", [](auto& rpc) {
+        return rpc.sync_registerServer(FLAGS_port);
+      });
+      control->call("reportServerWarmup", [&](auto& rpc) {
+        rpc.sync_reportServerWarmup(serverId, FLAGS_memory_mb * 1024 * 1024);
+      });
+      heartbeat = std::thread([&]() {
+        try {
+          ControlClient reporter(
+              FLAGS_control_plane_host, FLAGS_control_plane_port);
+          while (!heartbeatStop.load() && !shutdownRequested.load()) {
+            reportResources(reporter, serverId);
+            for (uint32_t i = 0; i < 50 && !heartbeatStop.load(); ++i) {
+              std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+          }
+        } catch (const std::exception& ex) {
+          fprintf(stderr, "Control-plane heartbeat failed: %s\n", ex.what());
+          heartbeatFailed.store(true);
+          shutdownRequested.store(true);
+        }
+      });
+    }
 
     if (FLAGS_verbose) {
       printf("UcacheBenchRpcServer starting\n");
@@ -492,7 +679,20 @@ int main(int argc, char** argv) {
           FLAGS_num_clients,
           FLAGS_timeout_seconds,
           FLAGS_process_ramp_seconds,
-          FLAGS_full_load_stabilization_seconds);
+          FLAGS_full_load_stabilization_seconds,
+          CalibrationOptions{
+              FLAGS_calibration_target_cpu,
+              FLAGS_calibration_cpu_count,
+              FLAGS_calibration_initial_qps,
+              FLAGS_calibration_interval_seconds,
+              FLAGS_calibration_max_steps,
+              0.01,
+              FLAGS_runtime_client_plan,
+              FLAGS_calibration_host_cpu,
+              FLAGS_max_protocol_error_rate,
+              acceptanceTargetCpu,
+              FLAGS_cpu_acceptance_required,
+              FLAGS_cpu_acceptance_max_cpu});
 
       // Set up phase change callback for metric tracking
       adminServer->setPhaseChangeCallback([server](
@@ -550,6 +750,25 @@ int main(int argc, char** argv) {
       server->startPeriodicStats(FLAGS_stats_interval_seconds);
     }
 
+    if (control) {
+      const uint64_t keyMin = std::random_device{}() & 0x7fffffff;
+      const auto keys = server->populate(
+          keyMin,
+          ObjectSizeDistribution::load(FLAGS_distribution_config),
+          FLAGS_population_workers,
+          FLAGS_population_fill_fraction,
+          shutdownRequested);
+      control->call("reportServerReady", [&](auto& rpc) {
+        rpc.sync_reportServerReady(serverId, keyMin, keys);
+      });
+      printf(
+          "SERVER_READY server_id=%ld key_min=%lu num_keys=%lu\n",
+          serverId,
+          keyMin,
+          keys);
+      fflush(stdout);
+    }
+
     // If admin server is enabled, wait for it to complete
     // Otherwise, wait for shutdown signal
     bool benchmarkCompleted = true;
@@ -577,6 +796,9 @@ int main(int argc, char** argv) {
     if (FLAGS_verbose) {
       printf("Ensuring UcacheBenchRpcServer has no new connections\n");
     }
+    const auto drainStart = std::chrono::steady_clock::now();
+    printf("THRIFT_SHUTDOWN_START\n");
+    fflush(stdout);
     ucacheBenchRpcServer->ensureAcceptorsShutdown();
 
     if (FLAGS_verbose) {
@@ -584,11 +806,17 @@ int main(int argc, char** argv) {
     }
     ucacheBenchRpcServer->stop();
     ucacheBenchRpcServer.reset();
+    printf(
+        "THRIFT_SHUTDOWN_COMPLETE duration_seconds=%.6f\n",
+        std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - drainStart)
+            .count());
+    fflush(stdout);
     if (FLAGS_verbose) {
       printf("UcacheBenchRpcServer stopped\n");
     }
 
-    return benchmarkCompleted ? 0 : 1;
+    return benchmarkCompleted && !heartbeatFailed.load() ? 0 : 1;
   } catch (const std::exception& ex) {
     printf("Server error: %s\n", ex.what());
     return 1;

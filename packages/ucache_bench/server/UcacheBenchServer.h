@@ -36,6 +36,8 @@
 namespace facebook {
 namespace ucachebench {
 
+struct ObjectSizeDistribution;
+
 using CacheAllocator = facebook::cachelib::Lru5B2QAllocator;
 using PoolId = facebook::cachelib::PoolId;
 
@@ -219,6 +221,13 @@ class UcacheBenchServer {
   UcbDeleteReply processUcbDeleteSync(const UcbDeleteRequest& req);
 
   void printStats();
+
+  uint64_t populate(
+      uint64_t keyMin,
+      const ObjectSizeDistribution& distribution,
+      uint32_t workers,
+      double fillFraction,
+      const std::atomic<bool>& cancelled);
 
   // Phase-based metric tracking for multi-client coordination
   enum class TrackingPhase {
