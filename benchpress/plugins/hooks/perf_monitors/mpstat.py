@@ -4,8 +4,6 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 
-# pyre-unsafe
-
 import subprocess
 
 from . import Monitor
@@ -48,14 +46,19 @@ class MPStat(Monitor):
         ```
         """
         cells = line.split()
-        if len(cells) >= 3 and cells[2] == "CPU":
+        if len(cells) < 2 or cells[0].count(":") != 2:
+            return
+        cpu_column = 2 if cells[1] in ("AM", "PM") else 1
+        if len(cells) <= cpu_column:
+            return
+        if cells[cpu_column] == "CPU":
             if len(self.headers) == 0:
-                self.headers = cells[3:]
-        elif len(cells) >= 3 and cells[2] == "all":
-            values = cells[3:]
+                self.headers = cells[cpu_column + 1 :]
+        elif cells[cpu_column] == "all":
+            values = cells[cpu_column + 1 :]
             if len(values) != len(self.headers):
                 return
-            obj = {"timestamp": f"{cells[0]} {cells[1]}"}
+            obj = {"timestamp": " ".join(cells[:cpu_column])}
             for i in range(len(self.headers)):
                 obj[self.headers[i]] = float(values[i])
             self.res.append(obj)
