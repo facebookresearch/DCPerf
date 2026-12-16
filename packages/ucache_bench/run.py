@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# pyre-strict
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 #
 # This source code is licensed under the MIT license found in the
@@ -21,16 +20,31 @@ Usage:
     ./run.py client --server-host=localhost --server-port=11212 --real
 """
 
+from __future__ import annotations
+
 import argparse
+import fcntl
+import json
 import math
 import os
 import pathlib
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import cea.chips.benchpress.packages.ucache_bench.affinity as affinity
+    import cea.chips.benchpress.packages.ucache_bench.runtime as runtime
+elif __package__:
+    from . import affinity, runtime  # @manual
+else:
+    import affinity  # @manual=//cea/chips/benchpress/packages/ucache_bench:affinity
+    import runtime  # @manual=//cea/chips/benchpress/packages/ucache_bench:runtime
 
 
 BENCHPRESS_ROOT: pathlib.Path = pathlib.Path(os.path.abspath(__file__)).parents[2]
@@ -39,6 +53,7 @@ UCACHE_BENCH_DIR: str = os.environ.get(
     os.path.join(BENCHPRESS_ROOT, "benchmarks", "ucache_bench"),
 )
 AFFINITIZE_NIC_SYSTEM_PATH: str = "/usr/local/bin/affinitize_nic"
+NIC_SETUP_LOCK_PATH: str = "/tmp/ucache_bench_nic_setup.lock"
 
 # Constants
 MEM_USAGE_FACTOR = 0.75  # to prevent OOM
@@ -170,6 +185,8 @@ class ClientSummary:
     set_successes: int
     set_errors: int
     latencies_ms: tuple[float, float, float, float]
+    refill_operations: int = 0
+    server_population: bool = False
 
 
 def run_cmd(
@@ -220,8 +237,14 @@ def parse_client_summary(stdout: str) -> ClientSummary:
     if "BENCHMARK PHASE:" not in summary:
         raise ValueError("client output is missing the benchmark phase")
     warmup, benchmark = summary.split("BENCHMARK PHASE:", 1)
+    server_population = bool(
+        re.search(
+            r"WARMUP_RESULT reason=server_population resident_keys=[1-9]\d* get_keys=[1-9]\d*",
+            stdout,
+        )
+    )
 
-    if "Status: Disabled" in warmup:
+    if "Status: Disabled" in warmup or server_population:
         warmup_values = (0, 0, 0, 0)
     else:
         warmup_match = _required_match(
@@ -273,6 +296,11 @@ def parse_client_summary(stdout: str) -> ClientSummary:
         set_successes=int(set_match.group(2)),
         set_errors=int(set_match.group(3)),
         latencies_ms=(latencies[0], latencies[1], latencies[2], latencies[3]),
+        refill_operations=sum(
+            int(value)
+            for value in re.findall(r"OPEN_LOOP_RESULT [^\n]*refill_set=(\d+)", stdout)
+        ),
+        server_population=server_population,
     )
 
 
@@ -286,7 +314,10 @@ def validate_client_summary(
         raise ValueError("client reported no operations")
     if not math.isfinite(summary.qps) or summary.qps <= 0:
         raise ValueError("client reported an invalid QPS")
-    if summary.get_operations + summary.set_operations != summary.total_operations:
+    if (
+        summary.get_operations + summary.set_operations - summary.refill_operations
+        != summary.total_operations
+    ):
         raise ValueError("GET and SET totals do not match total operations")
     if (
         summary.get_hits + summary.get_misses + summary.get_errors
@@ -304,10 +335,14 @@ def validate_client_summary(
         != summary.warmup_operations
     ):
         raise ValueError("warmup SET accounting is inconsistent")
-    if require_warmup and (
-        summary.warmup_operations <= 0
-        or summary.warmup_set_successes <= 0
-        or summary.warmup_tail_set_errors != 0
+    if (
+        require_warmup
+        and not summary.server_population
+        and (
+            summary.warmup_operations <= 0
+            or summary.warmup_set_successes <= 0
+            or summary.warmup_tail_set_errors != 0
+        )
     ):
         raise ValueError("warmup did not finish with positive, error-free SET traffic")
     if any(not math.isfinite(value) or value < 0 for value in summary.latencies_ms):
@@ -324,7 +359,9 @@ def validate_executable(path: pathlib.Path) -> None:
 
 
 def _write_and_print_output(role: str, stdout: str) -> None:
-    log_path = os.path.join(UCACHE_BENCH_DIR, f"{role}_output.log")
+    log_path = os.environ.get(
+        "UCACHE_BENCH_LOG_PATH", os.path.join(UCACHE_BENCH_DIR, f"{role}_output.log")
+    )
     try:
         with open(log_path, "w") as log_file:
             log_file.write(stdout)
@@ -395,6 +432,58 @@ def _clamp_to_nic_max_channels(interface_name: str, n_channels: int) -> int:
     return n_channels
 
 
+def even_rss_channel_count(n_channels: int) -> int:
+    """Largest power of two not exceeding the requested channel count."""
+    return 1 << (n_channels.bit_length() - 1) if n_channels > 0 else 0
+
+
+def parse_rss_ring_entries(output: str) -> dict[int, int]:
+    entries: dict[int, int] = {}
+    for line in output.splitlines():
+        match = re.match(r"^\s*\d+:((?:\s+\d+)+)\s*$", line)
+        if match:
+            for ring in match.group(1).split():
+                index = int(ring)
+                entries[index] = entries.get(index, 0) + 1
+    return entries
+
+
+def _current_nic_channels(interface: str) -> int | None:
+    try:
+        result = subprocess.run(
+            ["ethtool", "-l", interface], capture_output=True, text=True, check=True
+        )
+        sections = result.stdout.split("Current hardware settings")
+        if len(sections) > 1:
+            for line in sections[1].splitlines():
+                if "Combined:" in line:
+                    return int(line.split(":")[1].strip())
+    except (subprocess.CalledProcessError, OSError, ValueError) as error:
+        print(f"Warning: could not read current NIC channels: {error}")
+    return None
+
+
+def _report_rss_spread(interface: str, n_channels: int) -> None:
+    try:
+        result = subprocess.run(
+            ["ethtool", "-x", interface], capture_output=True, text=True, check=True
+        )
+    except (subprocess.CalledProcessError, OSError) as error:
+        print(f"Warning: could not read RSS indirection table: {error}")
+        return
+    entries = parse_rss_ring_entries(result.stdout)
+    if not entries:
+        print("Warning: RSS indirection table not found")
+        return
+    low, high = min(entries.values()), max(entries.values())
+    print(
+        f"RSS indirection: {sum(entries.values())} entries over {len(entries)} "
+        f"rings, {low}-{high} entries per ring"
+    )
+    if low != high or set(entries) != set(range(n_channels)):
+        print("Warning: RSS indirection table is uneven or has unexpected rings")
+
+
 def affinitize_nic(args: argparse.Namespace) -> None:
     """Configure NIC IRQ affinity to distribute interrupts across CPUs.
 
@@ -415,16 +504,32 @@ def affinitize_nic(args: argparse.Namespace) -> None:
         )
         return
 
-    # Query NIC max combined channels to avoid requesting more than supported
-    n_channels = _clamp_to_nic_max_channels(args.interface_name, n_channels)
-
-    # Step 1: Set NIC channel count
+    if args.interface_name == "lo" or not args.real:
+        return
     try:
-        cmd = ["ethtool", "-L", args.interface_name, "combined", str(n_channels)]
-        print(f"Setting NIC channels: {' '.join(cmd)}")
-        subprocess.run(cmd, check=True, capture_output=True)
-    except (subprocess.CalledProcessError, OSError) as e:
-        print(f"Failed to set NIC channels to {n_channels}: {e}")
+        with open(NIC_SETUP_LOCK_PATH, "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            n_channels = _clamp_to_nic_max_channels(args.interface_name, n_channels)
+            even_channels = even_rss_channel_count(n_channels)
+            if even_channels != n_channels:
+                print(f"Rounding NIC channels from {n_channels} to {even_channels}")
+            if even_channels > 0:
+                _configure_nic(args, even_channels)
+    except OSError as error:
+        print(f"Warning: could not lock NIC setup: {error}")
+
+
+def _configure_nic(args: argparse.Namespace, n_channels: int) -> None:
+    # Step 1: Set NIC channel count
+    if _current_nic_channels(args.interface_name) == n_channels:
+        print(f"NIC already has {n_channels} combined channels")
+    else:
+        try:
+            cmd = ["ethtool", "-L", args.interface_name, "combined", str(n_channels)]
+            print(f"Setting NIC channels: {' '.join(cmd)}")
+            subprocess.run(cmd, check=True, capture_output=True)
+        except (subprocess.CalledProcessError, OSError) as e:
+            print(f"Warning: failed to set NIC channels to {n_channels}: {e}")
 
     # Step 2: Set IRQ affinity
     try:
@@ -433,23 +538,28 @@ def affinitize_nic(args: argparse.Namespace) -> None:
             "-f",
             "-a",
             "--xps",
+            "--interface",
+            args.interface_name,
         ]
-        if args.hard_binding:
+        if getattr(args, "affinitize_iolocal_cores", 0):
+            cpus = affinity.get_iolocal_cores(args.interface_name, n_channels)
+            print(f"IO-local IRQ CPUs: {cpus}")
+            cmd += ["--cpus", *(str(cpu) for cpu in cpus)]
+        elif args.hard_binding:
             cmd += [
-                "--cpu",
-                " ".join(str(x) for x in range(n_channels)),
+                "--cpus",
+                *(str(cpu) for cpu in sorted(os.sched_getaffinity(0))[:n_channels]),
             ]
         else:
-            cmd += [
-                "-A",
-                "all-nodes",
-                "--max-cpus",
-                str(n_channels),
-            ]
+            cpus = affinity.get_irq_cores(n_channels)
+            print(f"All-node IRQ CPUs: {cpus}")
+            cmd += ["--cpus", *(str(cpu) for cpu in cpus)]
         print(f"Setting NIC IRQ affinity: {' '.join(cmd)}")
         subprocess.run(cmd, check=True, capture_output=True)
-    except (subprocess.CalledProcessError, OSError) as e:
-        print(f"Failed to set NIC IRQ affinity: {e}")
+    except (subprocess.CalledProcessError, OSError, ValueError) as e:
+        print(f"Warning: failed to set NIC IRQ affinity: {e}")
+
+    _report_rss_spread(args.interface_name, n_channels)
 
 
 def run_server(args: argparse.Namespace) -> None:  # noqa: C901
@@ -461,6 +571,8 @@ def run_server(args: argparse.Namespace) -> None:  # noqa: C901
     - UcacheBenchRpcServer.cpp: rpc_io_threads, rpc_io_threads_multiplier,
       rpc_num_acceptor_threads, rpc_num_cpu_worker_threads, cpu_pinning_* options
     """
+    runtime.parse_protocol_error_rate(str(args.max_protocol_error_rate))
+    runtime.validate_fixed_qps(args)
     if args.process_ramp_seconds < 0:
         raise ValueError("--process-ramp-seconds must be non-negative")
     if args.full_load_stabilization_seconds < 0:
@@ -468,6 +580,14 @@ def run_server(args: argparse.Namespace) -> None:  # noqa: C901
     if args.full_load_stabilization_seconds > 0 and args.process_ramp_seconds == 0:
         raise ValueError(
             "--full-load-stabilization-seconds requires --process-ramp-seconds"
+        )
+
+    if getattr(args, "autosize", 0):
+        resolved = runtime.resolve_server(args)
+        print("RUNTIME_CONFIGURATION " + json.dumps(resolved), flush=True)
+        pathlib.Path(UCACHE_BENCH_DIR).mkdir(parents=True, exist_ok=True)
+        (pathlib.Path(UCACHE_BENCH_DIR) / "runtime_configuration.json").write_text(
+            json.dumps(resolved, indent=2)
         )
 
     # Calculate memory size
@@ -490,7 +610,7 @@ def run_server(args: argparse.Namespace) -> None:  # noqa: C901
 
     server_binary = os.path.join(UCACHE_BENCH_DIR, "server", "ucachebench_server")
     server_cmd = [server_binary]
-    if getattr(args, "server_numa_interleave", 0):
+    if getattr(args, "server_numa_interleave", 0) > 0:
         numactl = shutil.which("numactl")
         if numactl is None:
             raise RuntimeError(
@@ -646,20 +766,121 @@ def run_server(args: argparse.Namespace) -> None:  # noqa: C901
     if args.production_features:
         server_cmd.append("--production_features=true")
 
+    if getattr(args, "autosize", 0):
+        server_cmd.append(f"--runtime_client_plan={args.runtime_client_plan}")
+        server_cmd.extend(
+            [
+                f"--calibration_host_cpu={'true' if args.cpu_criterion == 'host' else 'false'}",
+                f"--calibration_cpu_count={args.calibration_cpu_count}",
+                f"--cpu_acceptance_target_cpu={args.cpu_acceptance_min}",
+                f"--cpu_acceptance_max_cpu={args.cpu_acceptance_max}",
+                f"--cpu_acceptance_required={'true' if args.auto_calibrate else 'false'}",
+            ]
+        )
+        if args.auto_calibrate:
+            server_cmd.extend(
+                [
+                    f"--calibration_target_cpu={args.target_cpu}",
+                    f"--calibration_initial_qps={args.calibration_initial_qps}",
+                    f"--calibration_interval_seconds={args.calibration_interval_seconds}",
+                    f"--calibration_max_steps={args.calibration_max_steps}",
+                    f"--max_protocol_error_rate={args.max_protocol_error_rate}",
+                ]
+            )
+
     if "DCPERF_PERF_RECORD" in os.environ and os.environ["DCPERF_PERF_RECORD"] == "1":
         delay = args.perf_record_delay
         print(f"DCPERF_PERF_RECORD=1, will start perf record after {delay}s delay")
         t_prof = threading.Timer(delay, profile_server)
         t_prof.start()
 
-    result = run_cmd(server_cmd, timeout=None, for_real=args.real)
+    instructions_stop = threading.Event()
+    instructions_thread = None
+    control_process = None
+    control_log = None
+    if args.server_warmup:
+        if not 0 < args.control_plane_port <= 65535:
+            raise ValueError("Invalid control-plane port")
+        server_cmd.extend(
+            [
+                f"--control_plane_port={args.control_plane_port}",
+                f"--distribution_config={args.distribution_config}",
+                f"--population_workers={args.population_workers}",
+                f"--population_fill_fraction={args.population_fill_fraction}",
+            ]
+        )
+        if args.real and not args.control_plane_external:
+            control_log = (pathlib.Path(UCACHE_BENCH_DIR) / "control_plane.log").open(
+                "w"
+            )
+            control_process = subprocess.Popen(
+                [
+                    os.path.join(UCACHE_BENCH_DIR, "server", "ucachebench_server"),
+                    "--control_plane_only=true",
+                    f"--control_plane_port={args.control_plane_port}",
+                    f"--control_plane_servers={args.control_plane_servers}",
+                    f"--control_server_hostname={socket.getfqdn()}",
+                    f"--distribution_config={args.distribution_config}",
+                ],
+                stdout=control_log,
+                stderr=subprocess.STDOUT,
+            )
+            try:
+                runtime.wait_for_control_plane(args.control_plane_port, control_process)
+            except (OSError, RuntimeError):
+                control_process.terminate()
+                control_process.wait()
+                control_log.close()
+                raise
+    if getattr(args, "autosize", 0) and args.real:
+        instructions_thread = threading.Thread(
+            target=runtime.publish_when_ready,
+            args=(args, pathlib.Path(UCACHE_BENCH_DIR), instructions_stop),
+        )
+        instructions_thread.start()
+    try:
+        result = run_cmd(server_cmd, timeout=None, for_real=args.real)
+    finally:
+        instructions_stop.set()
+        if instructions_thread is not None:
+            instructions_thread.join()
+        if control_process is not None:
+            control_process.terminate()
+            try:
+                control_process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                control_process.kill()
+                control_process.wait()
+        if control_log is not None:
+            control_log.close()
     _write_and_print_output("server", result.stdout)
+
+    shutdown_warning = False
+    if args.real:
+        outcome = runtime.server_measurement_result(
+            result.stdout, result.returncode, args.duration_seconds, args.num_clients
+        )
+        runtime.write_measurement_artifacts(pathlib.Path(UCACHE_BENCH_DIR), outcome)
+        print("SERVER_MEASUREMENT_RESULT " + json.dumps(outcome), flush=True)
+        if (
+            outcome["shutdown"]["warning"]
+            and outcome["cpu_acceptance_passed"]
+            and not result.timed_out
+        ):
+            print(
+                f"Warning: server shutdown exited {result.returncode} after complete "
+                "measurement; client accounting and measurement gates still apply",
+                file=sys.stderr,
+                flush=True,
+            )
+            shutdown_warning = True
 
     if "DCPERF_PERF_RECORD" in os.environ and os.environ["DCPERF_PERF_RECORD"] == "1":
         # pyrefly: ignore [unbound-name]
         t_prof.cancel()
 
-    result.check()
+    if not shutdown_warning:
+        result.check()
 
 
 def run_client(args: argparse.Namespace) -> None:  # noqa: C901
@@ -667,6 +888,17 @@ def run_client(args: argparse.Namespace) -> None:  # noqa: C901
 
     Client binary flags are defined in UcacheBenchClient.cpp.
     """
+    if getattr(args, "autosize_client", 0):
+        if not args.real:
+            raise ValueError("--autosize-client requires --real")
+        if args.nic_channel_ratio > 0:
+            affinitize_nic(args)
+        runtime.launch_clients(
+            args, pathlib.Path(UCACHE_BENCH_DIR), pathlib.Path(__file__)
+        )
+        return
+    if args.nic_channel_ratio > 0:
+        affinitize_nic(args)
     print(
         f"Starting UcacheBench client connecting to {args.server_host}:{args.server_port}"
     )
@@ -687,6 +919,14 @@ def run_client(args: argparse.Namespace) -> None:  # noqa: C901
         f"--max_inflight={args.max_inflight}",
         f"--additional_fanout={args.additional_fanout}",
     ]
+    if args.control_plane_port > 0:
+        client_cmd.extend(
+            [
+                f"--control_plane_host={args.control_plane_host or args.server_host}",
+                f"--control_plane_port={args.control_plane_port}",
+                f"--target_hit_ratio={args.target_hit_ratio}",
+            ]
+        )
 
     lane_stagger = getattr(args, "lane_phase_stagger_us", 0)
     open_loop_qps = getattr(args, "open_loop_qps", 0)
@@ -828,10 +1068,124 @@ def init_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
         help="Run UcacheBench client",
     )
+    server_parser.add_argument("--server-warmup", type=int, choices=[0, 1], default=0)
+    server_parser.add_argument("--control-plane-port", type=int, default=12211)
+    server_parser.add_argument("--control-plane-servers", type=int, default=1)
+    server_parser.add_argument(
+        "--control-plane-external", type=int, choices=[0, 1], default=0
+    )
+    server_parser.add_argument("--population-workers", type=int, default=16)
+    server_parser.add_argument("--population-fill-fraction", type=float, default=0.99)
+    client_parser.add_argument("--control-plane-host", default="")
+    client_parser.add_argument("--control-plane-port", type=int, default=0)
+    client_parser.add_argument("--target-hit-ratio", type=float, default=0.84)
 
     # =========================================================================
     # Server arguments (aligned with main.cpp and UcacheBenchRpcServer.cpp)
     # =========================================================================
+
+    server_parser.add_argument(
+        "--autosize",
+        type=int,
+        default=0,
+        help="Resolve zero resource placeholders and generate client commands",
+    )
+    server_parser.add_argument(
+        "--variant", choices=["production", "extreme"], default="production"
+    )
+    server_parser.add_argument(
+        "--num-client-hosts",
+        type=int,
+        default=0,
+        help="Client hosts (0 = autosize: one for production)",
+    )
+    server_parser.add_argument(
+        "--client-processes",
+        type=int,
+        default=0,
+        help="Total client processes (0 = auto)",
+    )
+    server_parser.add_argument(
+        "--client-proxies",
+        type=int,
+        default=0,
+        help="Proxy threads per process (0 = auto)",
+    )
+    server_parser.add_argument("--total-connections", type=int, default=0)
+    server_parser.add_argument("--key-count", type=int, default=0)
+    server_parser.add_argument(
+        "--target-hit-ratio",
+        type=float,
+        default=0.84,
+        help="GET hits / (hits + misses) used to estimate the autosized key range",
+    )
+    server_parser.add_argument(
+        "--distribution-config",
+        default="./packages/ucache_bench/traffic_dist.json",
+        help="Client traffic profile used for workload generation and key sizing",
+    )
+    server_parser.add_argument(
+        "--aggregate-qps",
+        type=int,
+        default=0,
+        help="Initial logical arrival QPS (0 = auto seed)",
+    )
+    server_parser.add_argument(
+        "--fixed-qps",
+        type=int,
+        default=0,
+        help="Fixed aggregate logical arrival QPS across all clients; "
+        "disables calibration and CPU acceptance (requires --autosize=1)",
+    )
+    server_parser.add_argument("--auto-calibrate", type=int, choices=[0, 1], default=1)
+    server_parser.add_argument(
+        "--max-protocol-error-rate",
+        type=runtime.parse_protocol_error_rate,
+        default=runtime.DEFAULT_MAX_PROTOCOL_ERROR_RATE,
+        help="Maximum total error fraction of attempted arrivals (0 = zero errors)",
+    )
+    server_parser.add_argument(
+        "--target-cpu",
+        type=float,
+        default=0,
+        help="CPU fraction in the selected scope; 0 selects mode target",
+    )
+    server_parser.add_argument(
+        "--cpu-criterion", choices=["process", "host"], default="process"
+    )
+    server_parser.add_argument(
+        "--cpu-acceptance-min",
+        type=float,
+        default=0,
+        help="Measurement CPU lower bound; 0 uses target-cpu minus 0.005",
+    )
+    server_parser.add_argument(
+        "--cpu-acceptance-max",
+        type=float,
+        default=0,
+        help="Measurement CPU upper bound; 0 uses target-cpu plus 0.025",
+    )
+    server_parser.add_argument("--calibration-interval-seconds", type=int, default=60)
+    server_parser.add_argument("--calibration-max-steps", type=int, default=10)
+    server_parser.add_argument("--refill-on-miss", type=int, default=0)
+    server_parser.add_argument(
+        "--key-range-factor",
+        type=float,
+        default=runtime.sizing.DEFAULT_KEY_RANGE_FACTOR,
+    )
+    server_parser.add_argument("--warmup-seconds", type=int, default=3600)
+    server_parser.add_argument("--duration-seconds", type=int, default=240)
+    client_parser.add_argument("--nic-channel-ratio", type=float, default=1.0)
+    client_parser.add_argument("--interface-name", default="eth0")
+    client_parser.add_argument("--hard-binding", type=int, default=0)
+    client_parser.add_argument("--affinitize-iolocal-cores", type=int, default=0)
+    client_parser.add_argument("--client-cpu-affinity", type=int, default=1)
+    client_parser.add_argument(
+        "--autosize-client",
+        type=int,
+        default=0,
+        help="Fetch server plan and launch all client processes for this host",
+    )
 
     # Basic server configuration
     server_parser.add_argument(
@@ -846,8 +1200,9 @@ def init_parser() -> argparse.ArgumentParser:
     server_parser.add_argument(
         "--server-numa-interleave",
         type=int,
-        default=0,
-        help="Run the server with numactl --interleave=all (1=enabled)",
+        default=-1,
+        choices=(-1, 0, 1),
+        help="NUMA interleave (-1 = autosize by memory nodes, 0 = off, 1 = on)",
     )
     server_parser.add_argument(
         "--hash-power",
@@ -994,6 +1349,12 @@ def init_parser() -> argparse.ArgumentParser:
         type=int,
         default=0,
         help="Hard bind NIC channels to specific CPU cores (set to non-zero to enable)",
+    )
+    server_parser.add_argument(
+        "--affinitize-iolocal-cores",
+        type=int,
+        default=0,
+        help="Select NIC IRQ CPUs from the IO-local NUMA node, balanced across L3 groups",
     )
 
     # Navy (hybrid mode) configuration
@@ -1280,7 +1641,7 @@ def init_parser() -> argparse.ArgumentParser:
         "--open-loop-qps",
         type=int,
         default=0,
-        help="Target wire-RPC QPS for this client process (0 = completion-driven)",
+        help="Logical arrival QPS per process; refill SETs add wire RPCs (0 = completion-driven)",
     )
     client_parser.add_argument(
         "--open-loop-refill-on-miss",

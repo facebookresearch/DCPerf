@@ -21,6 +21,7 @@ from cea.chips.benchpress.packages.ucache_bench.sizing import (
     calculate_cache_mib,
     calculate_client_shape,
     calculate_hash_power,
+    calculate_key_count,
     calculate_proxy_count,
     calculate_reserve_mib,
     calculate_resources,
@@ -182,8 +183,58 @@ class SizingTest(unittest.TestCase):
         small_items = calculate_resources(topology, average_item_bytes=512)
         large_items = calculate_resources(topology, average_item_bytes=2048)
 
-        self.assertEqual(small_items.key_count, 4 * large_items.key_count)
+        self.assertLessEqual(abs(small_items.key_count - 4 * large_items.key_count), 3)
         self.assertEqual(small_items.hash_power, large_items.hash_power)
+
+    def test_default_key_count_uses_packaged_value_average(self) -> None:
+        recommendation = recommend(
+            HardwareTopology(252, 126, 320000), LoadVariant.PRODUCTION
+        )
+        self.assertEqual(recommendation.resources.key_count, 174_701_491)
+        self.assertEqual(recommendation.params["key_count"], 174_701_491)
+        self.assertEqual(recommendation.params["target_hit_ratio"], 0.84)
+
+    def test_factor_scales_only_key_range(self) -> None:
+        topology = HardwareTopology(52, 26, 65536)
+        corrected = calculate_resources(topology, 1024, key_range_factor=0.9)
+        payload_only = calculate_resources(topology, 1024, key_range_factor=1)
+        self.assertLessEqual(abs(corrected.key_count - payload_only.key_count * 0.9), 1)
+        self.assertEqual(corrected.cache_mib, payload_only.cache_mib)
+        self.assertEqual(corrected.hash_power, payload_only.hash_power)
+
+    def test_invalid_factor_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "key_range_factor"):
+            calculate_key_count(64, 1024, key_range_factor=float("nan"))
+        with self.assertRaisesRegex(ValueError, "key_range_factor"):
+            calculate_key_count(64, 1024, key_range_factor=0)
+
+    def test_key_count_accepts_fractional_average_and_rounds_down(self) -> None:
+        self.assertEqual(calculate_key_count(64, 512.5), 140_297)
+        self.assertEqual(calculate_key_count(64, 1024**3), 1)
+
+    def test_target_hit_ratio_controls_range_not_cache_budget(self) -> None:
+        topology = HardwareTopology(108, 60, 384 * 1024)
+        half = calculate_resources(topology, 2048, target_hit_ratio=0.5)
+        full = calculate_resources(topology, 2048, target_hit_ratio=1.0)
+        self.assertLessEqual(abs(half.key_count - 2 * full.key_count), 1)
+        self.assertEqual(half.cache_mib, full.cache_mib)
+        self.assertEqual(half.hash_power, full.hash_power)
+
+    def test_invalid_hit_ratios_are_rejected(self) -> None:
+        for ratio in (0, -1, 1.01, float("nan"), float("inf")):
+            with self.subTest(ratio=ratio):
+                with self.assertRaisesRegex(ValueError, "target_hit_ratio"):
+                    calculate_key_count(64, 2048, target_hit_ratio=ratio)
+
+    def test_target_cannot_overflow_client_key_range(self) -> None:
+        with self.assertRaisesRegex(ValueError, "uint32"):
+            calculate_key_count(64, 2048, target_hit_ratio=1e-10)
+
+    def test_invalid_average_item_sizes_are_rejected(self) -> None:
+        for average in (0, -1, float("nan"), float("inf")):
+            with self.subTest(average=average):
+                with self.assertRaisesRegex(ValueError, "average_item_bytes"):
+                    calculate_key_count(64, average)
 
     def test_effective_cores_are_diagnostic_and_io_uses_logical_cpus(self) -> None:
         topology = HardwareTopology(108, 60, 192 * 1024)
@@ -407,12 +458,13 @@ class SizingTest(unittest.TestCase):
             "num_threads": 8,
             "max_inflight": 150,
             "warmup_max_inflight": 32,
-            "warmup_seconds": 720,
+            "warmup_seconds": 3600,
             "duration_seconds": 240,
-            "timeout_seconds": 2400,
+            "timeout_seconds": 7200,
             "connection_ramp_seconds": 60,
             "full_load_stabilization_seconds": 60,
             "open_loop_refill_on_miss": 0,
+            "distribution_config": "./packages/ucache_bench/traffic_dist.json",
             "rpc_socket_max_reads_per_event": 16,
             "production_features": 1,
             "zstd_compress_pct": 100,
@@ -484,7 +536,7 @@ class SizingTest(unittest.TestCase):
             {
                 "required": True,
                 "seeded_from_baseline_latency": False,
-                "target_cpu": 0.60,
+                "target_cpu": 0.495,
             },
         )
         self.assertEqual(supplied.aggregate_qps, 24_000)

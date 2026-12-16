@@ -17,6 +17,8 @@ DECLARE_uint32(duration_seconds);
 DECLARE_uint32(warmup_seconds);
 DECLARE_bool(verbose);
 DECLARE_uint32(process_ramp_seconds);
+DECLARE_uint32(admin_port);
+DECLARE_uint32(control_plane_port);
 
 static bool ValidateServerPort(const char* flagname, uint32_t value) {
   if (value > 0 && value < 65536) {
@@ -33,10 +35,6 @@ DEFINE_validator(server_port, &ValidateServerPort);
 // Admin server flag for multi-client coordination
 // Note: admin_host is not needed - we use server_host since admin server
 // runs on the same machine as the cache server
-DEFINE_uint32(
-    admin_port,
-    0,
-    "Admin server port for multi-client coordination (0 = disabled)");
 
 using namespace facebook::ucachebench;
 
@@ -56,7 +54,8 @@ int main(int argc, char** argv) {
   }
 
   try {
-    if (FLAGS_process_ramp_seconds > 0 && FLAGS_admin_port == 0) {
+    if (FLAGS_process_ramp_seconds > 0 && FLAGS_admin_port == 0 &&
+        FLAGS_control_plane_port == 0) {
       throw std::runtime_error(
           "--process_ramp_seconds requires --admin_port for protocol v2 coordination");
     }

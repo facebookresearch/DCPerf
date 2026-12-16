@@ -321,6 +321,15 @@ class AdminConnection {
   // Returns the notification message, or empty string on error/timeout
   std::string waitForNotification(uint32_t timeoutSeconds = 0);
 
+  bool sendCalibrationHealth(
+      int32_t clientId,
+      uint64_t epoch,
+      uint64_t scheduled,
+      uint64_t dropped,
+      uint64_t errors,
+      uint64_t delivered,
+      uint64_t sampleTimeNs);
+
  private:
   // Send a command and receive response
   // Filters out broadcast notifications and buffers them for later retrieval
@@ -417,15 +426,21 @@ class UcacheBenchClient {
   }
 
  private:
-  std::string generateKey();
+  std::string generateKey(bool set = false);
   std::string generateValue();
 
   // Production traffic distribution support
   void loadTrafficDistribution(const std::string& configFile);
+  void loadTrafficDistributionJson(const std::string& content);
+  void notifyWarmupDone();
   uint32_t sampleFromPercentiles(double p50, double p75, double p95, double p99)
       const;
 
   TrafficDistribution distribution_;
+  uint64_t residentKeyMin_{0};
+  uint64_t residentKeyCount_{0};
+  uint64_t getKeyCount_{0};
+  uint32_t canonicalKeySize_{24};
 
   // mcrouter operations using UcacheBench service
   // These methods now accept a client pointer for per-thread client usage

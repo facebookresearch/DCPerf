@@ -14,6 +14,7 @@ set(SERVER_SOURCES
     UcacheBenchServiceInterceptor.cpp
     CpuManager.cpp
     UcacheBenchAdminServer.cpp
+    UcacheControlHandler.cpp
 )
 
 set(SERVER_HEADERS
@@ -27,6 +28,7 @@ set(SERVER_HEADERS
     CpuManager.h
     UcacheBenchAdminServer.h
     EgressTracker.h
+    UcacheControlHandler.h
 )
 
 add_executable(ucachebench_server ${SERVER_SOURCES} ${SERVER_HEADERS})
