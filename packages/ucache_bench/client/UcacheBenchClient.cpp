@@ -6,6 +6,13 @@
  */
 
 #include "UcacheBenchClient.h"
+#ifdef OSS_BUILD
+#include "../protocol/ControlClient.h"
+#include "../protocol/Workload.h"
+#else
+#include "cea/chips/benchpress/packages/ucache_bench/protocol/ControlClient.h"
+#include "cea/chips/benchpress/packages/ucache_bench/protocol/Workload.h"
+#endif
 
 #include <fmt/format.h>
 #include <netdb.h>
@@ -65,6 +72,21 @@ DECLARE_string(traffic_distribution);
 DECLARE_string(server_host);
 DECLARE_uint32(server_port);
 DECLARE_uint32(duration_seconds);
+DEFINE_uint32(admin_port, 0, "Admin server port for multi-client coordination");
+
+DEFINE_string(control_plane_host, "", "Thrift control-plane hostname");
+DEFINE_uint32(
+    control_plane_port,
+    0,
+    "Thrift control-plane port (0 = disabled)");
+DEFINE_double(
+    target_hit_ratio,
+    .84,
+    "Desired GET hit ratio for populated keys");
+DEFINE_uint32(
+    server_readiness_timeout,
+    3600,
+    "Server population timeout in seconds");
 
 namespace facebook {
 namespace ucachebench {
@@ -207,7 +229,29 @@ bool AdminConnection::isBroadcastNotification(const std::string& message) {
   // Command responses start with "OK" or "ERROR" or "STATUS"
   return message == "ALL_REGISTERED" || message == "ALL_WARMUP_DONE" ||
       message == "PREPARING_RAMP" || message.starts_with("RAMP_START ") ||
-      message.starts_with("MEASUREMENT_START ") || message == "ALL_DONE";
+      message.starts_with("MEASUREMENT_START ") ||
+      message.starts_with("OFFERED_QPS ") ||
+      message.starts_with("CALIBRATION_SAMPLE ") || message == "ALL_DONE";
+}
+
+bool AdminConnection::sendCalibrationHealth(
+    int32_t clientId,
+    uint64_t epoch,
+    uint64_t scheduled,
+    uint64_t dropped,
+    uint64_t errors,
+    uint64_t delivered,
+    uint64_t sampleTimeNs) {
+  return sendCommand(
+             fmt::format(
+                 "CALIBRATION_HEALTH {} {} {} {} {} {} {}",
+                 clientId,
+                 epoch,
+                 scheduled,
+                 dropped,
+                 errors,
+                 delivered,
+                 sampleTimeNs)) == "OK";
 }
 
 std::string AdminConnection::readLine() {
@@ -349,7 +393,7 @@ DEFINE_string(server_host, "::1", "Server hostname or IP address");
 DEFINE_uint32(server_port, 11211, "Server port");
 DEFINE_uint32(duration_seconds, 60, "Benchmark duration in seconds");
 
-DEFINE_uint32(warmup_seconds, 10, "Warmup duration in seconds");
+DEFINE_uint32(warmup_seconds, 10, "Client warmup duration in seconds");
 DEFINE_uint32(
     progress_interval_seconds,
     5,
@@ -496,7 +540,7 @@ DEFINE_uint32(
 DEFINE_uint64(
     open_loop_qps,
     0,
-    "Target wire-RPC QPS for this client process (0 = completion-driven "
+    "Target logical arrival QPS per process; refill SETs are additional wire RPCs (0 = completion-driven "
     "mode). FOUND, NOTFOUND, and STORED replies count as completed replies. "
     "Open-loop mode paces requests from absolute deadlines, independently of "
     "completions.");
@@ -815,8 +859,69 @@ bool UcacheBenchClient::connectToAdmin(const std::string& host, uint16_t port) {
 UcacheBenchClient::UcacheBenchClient() {
   validateOpenLoopFlags();
 
+  if (FLAGS_control_plane_port > 0) {
+    if (FLAGS_control_plane_port > 65535 || FLAGS_control_plane_host.empty() ||
+        FLAGS_zipfian || FLAGS_open_loop_refill_on_miss) {
+      throw std::invalid_argument(
+          "Server population requires a control plane, uniform GETs and no refills");
+    }
+    const auto started = std::chrono::steady_clock::now();
+    const auto deadline =
+        started + std::chrono::seconds(FLAGS_server_readiness_timeout);
+    ControlClient control(FLAGS_control_plane_host, FLAGS_control_plane_port);
+    while (!control.call(
+        "isPartyReady", [](auto& rpc) { return rpc.sync_isPartyReady(); })) {
+      if (std::chrono::steady_clock::now() >= deadline) {
+        throw std::runtime_error("Server population readiness deadline");
+      }
+      std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+    ServerAssignment assignment;
+    const auto token = fmt::format(
+        "{}-{}-{}",
+        getpid(),
+        started.time_since_epoch().count(),
+        std::random_device{}());
+    control.call("connectToServer", [&](auto& rpc) {
+      rpc.sync_connectToServer(assignment, token);
+    });
+    KeyRange range;
+    control.call("getKeyRange", [&](auto& rpc) {
+      rpc.sync_getKeyRange(
+          range, *assignment.clientId(), FLAGS_target_hit_ratio);
+    });
+    std::string distribution;
+    control.call("getObjectSizeDist", [&](auto& rpc) {
+      rpc.sync_getObjectSizeDist(distribution, *assignment.clientId());
+    });
+    loadTrafficDistributionJson(distribution);
+    distribution_.enabled = true;
+    FLAGS_server_host = *assignment.serverHostname();
+    FLAGS_server_port = *assignment.serverPort();
+    FLAGS_admin_port = *assignment.adminPort();
+    residentKeyMin_ = *range.minKey();
+    residentKeyCount_ = *range.setMaxKey() - residentKeyMin_ + 1;
+    getKeyCount_ = *range.maxKey() - residentKeyMin_ + 1;
+    canonicalKeySize_ = *range.keySize();
+    FLAGS_warmup_seconds = std::max(1u, FLAGS_warmup_seconds);
+    printf(
+        "CLIENT_SERVER_ASSIGNMENT client_id=%ld server_id=%ld host=%s "
+        "port=%u key_min=%lu resident_keys=%lu get_keys=%lu readiness_seconds=%.3f\n",
+        *assignment.clientId(),
+        *assignment.serverId(),
+        FLAGS_server_host.c_str(),
+        FLAGS_server_port,
+        residentKeyMin_,
+        residentKeyCount_,
+        getKeyCount_,
+        std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - started)
+            .count());
+    fflush(stdout);
+  }
+
   // Load traffic distribution if configured
-  if (FLAGS_use_distribution) {
+  if (FLAGS_use_distribution && residentKeyCount_ == 0) {
     if (FLAGS_distribution_config.empty()) {
       throw std::runtime_error(
           "Must specify --distribution_config when --use_distribution=true");
@@ -1012,6 +1117,7 @@ UcacheBenchClient::~UcacheBenchClient() {
 }
 
 UcacheBenchClient::WarmupResults UcacheBenchClient::warmup() {
+  const auto connectionStarted = std::chrono::steady_clock::now();
   if (FLAGS_warmup_seconds == 0) {
     if (FLAGS_verbose) {
       printf("Warmup disabled (warmup_seconds=0)\n");
@@ -1021,18 +1127,7 @@ UcacheBenchClient::WarmupResults UcacheBenchClient::warmup() {
     warmupResults.startTime = std::chrono::steady_clock::now();
     warmupResults.endTime = warmupResults.startTime;
     warmupResults.success = true;
-    if (hasAdminConnection()) {
-      if (!adminConnection_->sendWarmupDone(clientId_)) {
-        throw std::runtime_error("Failed to report disabled warmup completion");
-      }
-      const std::string expectedNotification =
-          FLAGS_process_ramp_seconds > 0 ? "PREPARING_RAMP" : "ALL_WARMUP_DONE";
-      const std::string notification = adminConnection_->waitForNotification(0);
-      if (notification != expectedNotification) {
-        throw std::runtime_error(
-            "Unexpected post-warmup notification: " + notification);
-      }
-    }
+    notifyWarmupDone();
     return warmupResults;
   }
 
@@ -1078,7 +1173,6 @@ UcacheBenchClient::WarmupResults UcacheBenchClient::warmup() {
   std::atomic<uint64_t> setErrors{0};
   std::atomic<uint64_t> tailSetErrors{0};
   std::atomic<bool> shouldStop{false};
-
   // Adaptive load control: shared dynamic inflight limit
   // All workers read this to cap their concurrency. The control thread adjusts
   // it based on observed error rate (TCP congestion control style: AIMD).
@@ -1321,7 +1415,7 @@ UcacheBenchClient::WarmupResults UcacheBenchClient::warmup() {
         if (std::chrono::steady_clock::now() >= activationDeadline) {
           co_return;
         }
-        std::string key = generateKey();
+        std::string key = generateKey(true);
         std::string value = generateValue();
 
         auto requestOwner =
@@ -1461,6 +1555,32 @@ UcacheBenchClient::WarmupResults UcacheBenchClient::warmup() {
       system("ss -s 2>/dev/null | grep estab >> /tmp/ucache_scan_debug.txt");
       fclose(f);
     }
+  }
+
+  if (residentKeyCount_ > 0) {
+    WarmupResults result;
+    result.startTime = connectionStarted;
+    result.endTime = std::chrono::steady_clock::now();
+    result.success = true;
+    {
+      std::lock_guard<std::mutex> lock(warmupStartMutex);
+      shouldStop.store(true);
+    }
+    warmupStartCv.notify_all();
+    if (adaptiveThread.joinable()) {
+      adaptiveThread.join();
+    }
+    if (progressThread.joinable()) {
+      progressThread.join();
+    }
+    warmupThreadGuard.dismiss();
+    printf(
+        "WARMUP_RESULT reason=server_population resident_keys=%lu get_keys=%lu\n",
+        residentKeyCount_,
+        getKeyCount_);
+    fflush(stdout);
+    notifyWarmupDone();
+    return result;
   }
 
   startTime = std::chrono::steady_clock::now();
@@ -1717,7 +1837,7 @@ UcacheBenchClient::WarmupResults UcacheBenchClient::warmup() {
 
   if (!warmupResults.success) {
     throw std::runtime_error(
-        "Warmup did not recover to a clean stable tail; refusing to report readiness");
+        "Warmup did not converge with a clean stable tail; refusing to report readiness");
   }
 
   // Notify admin server that warmup is done (if connected)
@@ -1933,6 +2053,17 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
   // Open-loop accounting is per proxy. Each entry is touched only from that
   // proxy's EventBase, then merged after all workers join.
   std::vector<OpenLoopWorkerStats> openLoopStats(clients.size());
+  struct alignas(64) CalibrationCounters {
+    std::atomic<uint64_t> scheduled{0};
+    std::atomic<uint64_t> dropped{0};
+    std::atomic<uint64_t> errors{0};
+    std::atomic<uint64_t> delivered{0};
+  };
+  std::vector<std::unique_ptr<CalibrationCounters>> calibrationCounters;
+  for (size_t i = 0; i < clients.size(); ++i) {
+    calibrationCounters.push_back(std::make_unique<CalibrationCounters>());
+  }
+  std::atomic<uint64_t> currentQps{FLAGS_open_loop_qps};
   std::vector<std::shared_ptr<detail::PhysicalOutstandingTracker>>
       benchmarkPhysicalOutstanding;
   benchmarkPhysicalOutstanding.reserve(clients.size());
@@ -2043,10 +2174,55 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
       if (error.empty() && !adminConnection_->sendRampStarted(clientId_)) {
         error = "Failed to report RAMP_STARTED";
       }
-      const std::string notification = error.empty()
+      std::string notification = error.empty()
           ? adminConnection_->waitForNotification(
                 rampCoordinationTimeoutSeconds(FLAGS_process_ramp_seconds))
           : std::string{};
+      while (error.empty() &&
+             (notification.starts_with("OFFERED_QPS ") ||
+              notification.starts_with("CALIBRATION_SAMPLE "))) {
+        std::istringstream controlMessage(notification);
+        std::string control;
+        uint64_t value = 0;
+        if (!(controlMessage >> control >> value) || value == 0) {
+          error = "Invalid calibration notification";
+          break;
+        }
+        if (control == "OFFERED_QPS") {
+          if (value < clients.size()) {
+            error = "Calibration QPS leaves a proxy without traffic";
+            break;
+          }
+          currentQps.store(value, std::memory_order_release);
+        } else {
+          uint64_t scheduled = 0;
+          uint64_t dropped = 0;
+          uint64_t errors = 0;
+          uint64_t delivered = 0;
+          for (const auto& counters : calibrationCounters) {
+            scheduled += counters->scheduled.load(std::memory_order_relaxed);
+            dropped += counters->dropped.load(std::memory_order_relaxed);
+            errors += counters->errors.load(std::memory_order_relaxed);
+            delivered += counters->delivered.load(std::memory_order_relaxed);
+          }
+          const auto sampleTimeNs =
+              std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  std::chrono::steady_clock::now().time_since_epoch())
+                  .count();
+          if (!adminConnection_->sendCalibrationHealth(
+                  clientId_,
+                  value,
+                  scheduled,
+                  dropped,
+                  errors,
+                  delivered,
+                  sampleTimeNs)) {
+            error = "Failed to report calibration health";
+            break;
+          }
+        }
+        notification = adminConnection_->waitForNotification(600);
+      }
       std::istringstream measurementMessage(notification);
       std::string command;
       int64_t measurementWallStartNs = 0;
@@ -2119,7 +2295,7 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
     printf(
         "[open_loop] target_qps=%lu per client process, proxies=%zu, "
         "max_outstanding=%u per proxy, max_lateness_us=%lu\n",
-        FLAGS_open_loop_qps,
+        currentQps.load(),
         clients.size(),
         FLAGS_open_loop_max_outstanding,
         FLAGS_open_loop_max_lateness_us);
@@ -2386,6 +2562,10 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
             p.setValue(std::move(reply));
           });
       if (!dispatched) {
+        if (!measuredRequest) {
+          calibrationCounters[workerId]->errors.fetch_add(
+              1, std::memory_order_relaxed);
+        }
         requestOwner->physicalLease.release();
         if (sampleLat) {
           gLatLostSamples.fetch_add(1, std::memory_order_relaxed);
@@ -2424,6 +2604,8 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
           gLatLostSamples.fetch_add(1, std::memory_order_relaxed);
         }
         if (!measuredRequest) {
+          calibrationCounters[workerId]->errors.fetch_add(
+              1, std::memory_order_relaxed);
           co_return RequestOutcome::Unmeasured;
         }
         const bool cancelledAtEnd = (openLoopEnabled || coordinatedRamp) &&
@@ -2437,6 +2619,16 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
                                  : RequestOutcome::Timeout;
       }
 
+      if (!measuredRequest) {
+        if (*result.result() == carbon::Result::FOUND ||
+            *result.result() == carbon::Result::NOTFOUND) {
+          calibrationCounters[workerId]->delivered.fetch_add(
+              1, std::memory_order_relaxed);
+        } else {
+          calibrationCounters[workerId]->errors.fetch_add(
+              1, std::memory_order_relaxed);
+        }
+      }
       auto opEndTime = std::chrono::steady_clock::now();
       if ((openLoopEnabled || coordinatedRamp) &&
           opEndTime >= measurementEndTime()) {
@@ -2519,6 +2711,10 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
         }
         if (openLoopEnabled && !refillPhysicalLease) {
           if (!measuredRequest) {
+            calibrationCounters[workerId]->errors.fetch_add(
+                1, std::memory_order_relaxed);
+          }
+          if (!measuredRequest) {
             co_return RequestOutcome::Unmeasured;
           }
           workerSetOps[workerId]->fetch_add(1);
@@ -2565,6 +2761,10 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
               p.setValue(std::move(reply));
             });
         if (!setDispatched) {
+          if (!measuredRequest) {
+            calibrationCounters[workerId]->errors.fetch_add(
+                1, std::memory_order_relaxed);
+          }
           setRequestOwner->physicalLease.release();
           if (!measuredRequest) {
             co_return RequestOutcome::Unmeasured;
@@ -2588,6 +2788,8 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
           }
         } catch (const std::exception&) {
           if (!measuredRequest) {
+            calibrationCounters[workerId]->errors.fetch_add(
+                1, std::memory_order_relaxed);
             co_return RequestOutcome::Unmeasured;
           }
           const bool cancelledAtEnd = (openLoopEnabled || coordinatedRamp) &&
@@ -2600,6 +2802,10 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
                                    : RequestOutcome::Timeout;
         }
 
+        if (!measuredRequest && *setResult.result() != carbon::Result::STORED) {
+          calibrationCounters[workerId]->errors.fetch_add(
+              1, std::memory_order_relaxed);
+        }
         const auto logicalEndTime = std::chrono::steady_clock::now();
         if (!measuredRequest) {
           co_return RequestOutcome::Unmeasured;
@@ -2657,7 +2863,7 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
       }
 
       auto opStartTime = scheduledTime;
-      std::string key = generateKey();
+      std::string key = generateKey(true);
       std::string value = generateValue();
 
       auto requestOwner =
@@ -2696,6 +2902,10 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
             p.setValue(std::move(reply));
           });
       if (!dispatched) {
+        if (!measuredRequest) {
+          calibrationCounters[workerId]->errors.fetch_add(
+              1, std::memory_order_relaxed);
+        }
         requestOwner->physicalLease.release();
         if (!measuredRequest) {
           co_return RequestOutcome::Unmeasured;
@@ -2720,6 +2930,8 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
         }
       } catch (const std::exception&) {
         if (!measuredRequest) {
+          calibrationCounters[workerId]->errors.fetch_add(
+              1, std::memory_order_relaxed);
           co_return RequestOutcome::Unmeasured;
         }
         const bool cancelledAtEnd = (openLoopEnabled || coordinatedRamp) &&
@@ -2733,6 +2945,15 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
                                  : RequestOutcome::Timeout;
       }
 
+      if (!measuredRequest) {
+        if (*result.result() == carbon::Result::STORED) {
+          calibrationCounters[workerId]->delivered.fetch_add(
+              1, std::memory_order_relaxed);
+        } else {
+          calibrationCounters[workerId]->errors.fetch_add(
+              1, std::memory_order_relaxed);
+        }
+      }
       auto opEndTime = std::chrono::steady_clock::now();
       if (!measuredRequest) {
         co_return RequestOutcome::Unmeasured;
@@ -2780,8 +3001,11 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
           folly::hash::twang_mix64(processSeed) % proxyCount;
       const uint64_t rotatedWorker =
           (workerId + proxyCount - remainderOffset) % proxyCount;
-      const uint64_t workerRate = FLAGS_open_loop_qps / proxyCount +
-          (rotatedWorker < FLAGS_open_loop_qps % proxyCount ? 1 : 0);
+      const auto rateForWorker = [&]() {
+        const auto qps = currentQps.load(std::memory_order_acquire);
+        return qps / proxyCount + (rotatedWorker < qps % proxyCount ? 1 : 0);
+      };
+      uint64_t workerRate = rateForWorker();
 
       if (workerRate > 0) {
         const uint64_t periodNs =
@@ -2790,17 +3014,18 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
             folly::hash::twang_mix64((processSeed << 32) ^ workerId) % periodNs;
         const auto phase = std::chrono::nanoseconds(phaseNs);
         uint64_t sequence = 0;
+        auto pacingStart = startTime;
 
         auto deadlineFor = [&](uint64_t seq) {
           const uint64_t wholeSeconds = seq / workerRate;
           const uint64_t remainder = seq % workerRate;
           const uint64_t fractionalNs = remainder * 1000000000ULL / workerRate;
-          return startTime + phase + std::chrono::seconds(wholeSeconds) +
+          return pacingStart + phase + std::chrono::seconds(wholeSeconds) +
               std::chrono::nanoseconds(fractionalNs);
         };
         auto sequenceAtOrAfter =
             [&](std::chrono::steady_clock::time_point time) -> uint64_t {
-          const auto origin = startTime + phase;
+          const auto origin = pacingStart + phase;
           if (time <= origin) {
             return uint64_t{0};
           }
@@ -2844,6 +3069,12 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
             co_await folly::coro::co_reschedule_on_current_executor;
           }
 
+          const auto newRate = rateForWorker();
+          if (newRate != workerRate) {
+            workerRate = newRate;
+            pacingStart = std::chrono::steady_clock::now();
+            sequence = 0;
+          }
           const auto deadline = deadlineFor(sequence);
           if (deadline >= measurementEndTime()) {
             break;
@@ -2882,6 +3113,12 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
                   std::chrono::duration_cast<std::chrono::nanoseconds>(
                       pacerNow - deadline));
             }
+            if (!measuredRequest) {
+              calibrationCounters[workerId]->scheduled.fetch_add(
+                  skipped, std::memory_order_relaxed);
+              calibrationCounters[workerId]->dropped.fetch_add(
+                  skipped, std::memory_order_relaxed);
+            }
             stats.scheduled += measuredSkipped;
             stats.droppedLate += measuredSkipped;
             sequence += skipped;
@@ -2889,6 +3126,10 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
           }
 
           ++sequence;
+          if (!measuredRequest) {
+            calibrationCounters[workerId]->scheduled.fetch_add(
+                1, std::memory_order_relaxed);
+          }
           const auto lag = std::chrono::duration_cast<std::chrono::nanoseconds>(
               pacerNow - deadline);
           if (measuredRequest) {
@@ -2899,6 +3140,10 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
           auto admissionLease =
               physicalOutstanding->tryAcquire(FLAGS_open_loop_max_outstanding);
           if (!admissionLease) {
+            if (!measuredRequest) {
+              calibrationCounters[workerId]->dropped.fetch_add(
+                  1, std::memory_order_relaxed);
+            }
             if (measuredRequest) {
               ++stats.droppedAtCap;
             }
@@ -3185,7 +3430,7 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
         "dropped_at_cap=%lu dropped_at_window_end=%lu "
         "logical_outstanding_at_window_end=%lu scheduled_conserved=%s "
         "dispatched_conserved=%s\n",
-        FLAGS_open_loop_qps,
+        currentQps.load(),
         totals.scheduled,
         totals.dispatched,
         totals.completedSuccess,
@@ -3200,8 +3445,8 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
         scheduledConserved ? "true" : "false",
         dispatchedConserved ? "true" : "false");
     printf(
-        "OPEN_LOOP_RATES wire_offered_qps=%.1f wire_dispatched_qps=%.1f "
-        "wire_completed_reply_qps=%.1f generator_limited=%s "
+        "OPEN_LOOP_RATES logical_offered_qps=%.1f logical_dispatched_qps=%.1f "
+        "logical_completed_reply_qps=%.1f generator_limited=%s "
         "generator_drop_pct=%.4f latency_population=completed_replies_only "
         "latency_omitted=%lu "
         "scheduler_lag_mean_us=%.1f scheduler_lag_p99_us=%lu "
@@ -3218,6 +3463,18 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
         schedulerLagP99Us,
         totals.schedulerLagNsMax / 1000.0,
         totals.outstandingHighWater);
+    printf(
+        "OPEN_LOOP_WIRE_RATES dispatched_qps=%.1f completed_qps=%.1f refill_qps=%.1f\n",
+        (totals.wireGetDispatched + totals.wireSetDispatched) / duration,
+        (totals.getResultCounts.at(static_cast<size_t>(carbon::Result::FOUND)) +
+         totals.getResultCounts.at(
+             static_cast<size_t>(carbon::Result::NOTFOUND)) +
+         totals.setResultCounts.at(
+             static_cast<size_t>(carbon::Result::STORED)) +
+         totals.refillResultCounts.at(
+             static_cast<size_t>(carbon::Result::STORED))) /
+            duration,
+        totals.wireRefillSetDispatched / duration);
     printf(
         "OPEN_LOOP_WIRE_DISPATCHES get=%lu direct_set=%lu refill_set=%lu "
         "set_total=%lu total=%lu\n",
@@ -3440,23 +3697,32 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
   return results;
 }
 
-std::string UcacheBenchClient::generateKey() {
+std::string UcacheBenchClient::generateKey(bool set) {
+  if (residentKeyCount_ > 0) {
+    const auto size = set ? residentKeyCount_ : getKeyCount_;
+    return numberedKey(
+        residentKeyMin_ + folly::Random::rand64(size), canonicalKeySize_);
+  }
+  const uint32_t keyCount = FLAGS_key_count;
   uint32_t keyId;
 
   if (FLAGS_zipfian) {
     // Use Zipfian distribution for hot-key access pattern
     // Thread-local generator to avoid contention
     thread_local std::unique_ptr<ZipfianGenerator> zipfGen;
-    if (!zipfGen || zipfGen->getSkew() != FLAGS_zipfian_skew) {
-      zipfGen = std::make_unique<ZipfianGenerator>(
-          FLAGS_key_count, FLAGS_zipfian_skew);
+    thread_local uint32_t zipfKeyCount = 0;
+    if (!zipfGen || zipfKeyCount != keyCount ||
+        zipfGen->getSkew() != FLAGS_zipfian_skew) {
+      zipfGen =
+          std::make_unique<ZipfianGenerator>(keyCount, FLAGS_zipfian_skew);
+      zipfKeyCount = keyCount;
     }
 
     if (FLAGS_hot_key_ratio > 0.0) {
       // Hybrid mode: hot_key_ratio of keys get extra access frequency
       // This simulates production's hot key detection (25x frequency)
       uint32_t hotKeyCount =
-          static_cast<uint32_t>(FLAGS_key_count * FLAGS_hot_key_ratio);
+          static_cast<uint32_t>(keyCount * FLAGS_hot_key_ratio);
       if (hotKeyCount < 1) {
         hotKeyCount = 1;
       }
@@ -3467,20 +3733,18 @@ std::string UcacheBenchClient::generateKey() {
         keyId = folly::Random::rand32(hotKeyCount);
       } else {
         // Access a cold key (uniform random from remaining keys)
-        keyId =
-            hotKeyCount + folly::Random::rand32(FLAGS_key_count - hotKeyCount);
+        keyId = hotKeyCount + folly::Random::rand32(keyCount - hotKeyCount);
       }
     } else {
       // Pure Zipfian distribution
       // Scramble the key ID to avoid sequential access patterns
       // This matches YCSB's ScrambledZipfianGenerator behavior
       uint64_t zipfValue = zipfGen->next();
-      keyId =
-          static_cast<uint32_t>((zipfValue * 0x9E3779B9ULL) % FLAGS_key_count);
+      keyId = static_cast<uint32_t>((zipfValue * 0x9E3779B9ULL) % keyCount);
     }
   } else {
     // Original uniform random distribution
-    keyId = folly::Random::rand32(FLAGS_key_count);
+    keyId = folly::Random::rand32(keyCount);
   }
 
   if (distribution_.enabled) {
@@ -3514,38 +3778,6 @@ std::string UcacheBenchClient::generateKey() {
   // Default behavior: fixed format key
   return fmt::format("key_{:08d}", keyId);
 }
-
-namespace {
-
-// Values are built from a small token vocabulary rather than random bytes.
-// Real cache payloads are serialized records and compress several-fold;
-// uniformly random bytes are incompressible, which would understate the cost
-// of the server's reply-compression codec and misrepresent the memory traffic
-// of copying them. Deterministic in the key hash so a given key keeps stable
-// content across SETs.
-constexpr const char* kValueTokens[] = {
-    "user_id",      "session",  "timestamp",  "region",     "payload",
-    "metadata",     "version",  "checksum",   "attributes", "profile",
-    "account",      "status",   "created_at", "updated_at", "expires",
-    "content_type", "encoding", "compressed", "shard",      "replica",
-    "true",         "false",    "null",       "value",
-};
-constexpr size_t kNumValueTokens =
-    sizeof(kValueTokens) / sizeof(kValueTokens[0]);
-
-std::string makeCompressibleValue(uint32_t valueSize, uint64_t seed) {
-  std::string value;
-  value.reserve(valueSize + 16);
-  uint64_t h = seed ? seed : 0x9E3779B97F4A7C15ULL;
-  while (value.size() < valueSize) {
-    h = folly::hash::twang_mix64(h);
-    value += kValueTokens[h % kNumValueTokens];
-    value.push_back((h & 1) ? '=' : ',');
-  }
-  value.resize(valueSize);
-  return value;
-}
-} // namespace
 
 std::string UcacheBenchClient::generateValue() {
   if (distribution_.enabled) {
@@ -3676,6 +3908,7 @@ void UcacheBenchClient::sendUcbSetRequestSync(
 }
 
 void UcacheBenchClient::printResults(const BenchmarkResults& results) {
+  const auto& warmup = results.warmupResults;
   auto duration =
       std::chrono::duration<double>(results.endTime - results.startTime)
           .count();
@@ -3703,7 +3936,13 @@ void UcacheBenchClient::printResults(const BenchmarkResults& results) {
 
   // Warmup Summary
   printf("WARMUP PHASE:\n");
-  if (results.warmupResults.totalOps == 0) {
+  if (residentKeyCount_ > 0) {
+    printf("  Status: Server populated\n");
+    printf(
+        "  Connection activation: %.3f seconds\n",
+        std::chrono::duration<double>(warmup.endTime - warmup.startTime)
+            .count());
+  } else if (results.warmupResults.totalOps == 0) {
     printf("  Status: Disabled (warmup_seconds=0)\n");
   } else {
     auto warmupDuration =
@@ -3796,6 +4035,11 @@ void UcacheBenchClient::loadTrafficDistribution(const std::string& configFile) {
   std::string content(
       (std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
 
+  loadTrafficDistributionJson(content);
+}
+
+void UcacheBenchClient::loadTrafficDistributionJson(
+    const std::string& content) {
   // Parse JSON using folly::dynamic
   folly::dynamic config;
   try {
@@ -3820,6 +4064,20 @@ void UcacheBenchClient::loadTrafficDistribution(const std::string& configFile) {
   distribution_.setValueSizeP75 = config["set_value_size_p75"].asDouble();
   distribution_.setValueSizeP95 = config["set_value_size_p95"].asDouble();
   distribution_.setValueSizeP99 = config["set_value_size_p99"].asDouble();
+}
+
+void UcacheBenchClient::notifyWarmupDone() {
+  if (!hasAdminConnection()) {
+    return;
+  }
+  if (!adminConnection_->sendWarmupDone(clientId_)) {
+    throw std::runtime_error("Failed to report client connection readiness");
+  }
+  const std::string expected =
+      FLAGS_process_ramp_seconds > 0 ? "PREPARING_RAMP" : "ALL_WARMUP_DONE";
+  if (adminConnection_->waitForNotification(0) != expected) {
+    throw std::runtime_error("Unexpected post-warmup notification");
+  }
 }
 
 uint32_t UcacheBenchClient::sampleFromPercentiles(

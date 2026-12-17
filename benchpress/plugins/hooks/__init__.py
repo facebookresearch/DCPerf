@@ -19,6 +19,7 @@ from .result import ResultHook
 from .shell import ShellHook
 from .tao_instruction import TaoInstructionHook
 from .toplev import Toplev
+from .ucache_instruction import UcacheInstructionHook
 from .user_script import UserScript
 
 if not open_source:
@@ -39,6 +40,7 @@ def register_hooks(factory):
     factory.register("result", ResultHook)
     factory.register("shell", ShellHook)
     factory.register("tao_instruction", TaoInstructionHook)
+    factory.register("ucache_instruction", UcacheInstructionHook)
     factory.register("toplev", Toplev)
     factory.register("user-script", UserScript)
 
