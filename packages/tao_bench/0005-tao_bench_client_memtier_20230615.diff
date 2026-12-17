@@ -620,7 +620,7 @@ index ccb7a57..5009ee5 100755
          if (cfg.data_size ||
              cfg.data_size_list.is_defined() ||
              cfg.data_size_range.is_defined()) {
-@@ -1493,7 +1595,17 @@ int main(int argc, char *argv[])
+@@ -1493,7 +1595,18 @@ int main(int argc, char *argv[])
      }
  
      if (!cfg.data_import || cfg.generate_keys) {
@@ -633,13 +633,14 @@ index ccb7a57..5009ee5 100755
 +            for (unsigned i = 0; i < cfg.key_bytes - 1; ++i) {
 +                cfg.generated_key[i] = static_cast<char>((rand() % 26) + 97);
 +            }
++            cfg.generated_key[cfg.key_bytes - 1] = '\0';
 +            obj_gen->set_key_prefix(cfg.generated_key);
 +        }
 +
          obj_gen->set_key_range(cfg.key_minimum, cfg.key_maximum);
      }
      if (cfg.key_stddev>0 || cfg.key_median>0) {
-@@ -1631,6 +1743,11 @@ int main(int argc, char *argv[])
+@@ -1631,6 +1744,11 @@ int main(int argc, char *argv[])
          cfg.server_addr = NULL;
      }
  
