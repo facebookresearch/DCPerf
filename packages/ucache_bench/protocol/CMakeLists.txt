@@ -65,6 +65,27 @@ add_custom_target(ucachebench_oss_carbon_gen DEPENDS ${OSS_CARBON_FILES})
 
 set(THRIFT_GEN_ROOT "${CMAKE_CURRENT_BINARY_DIR}")
 set(THRIFT_GEN_DIR "${THRIFT_GEN_ROOT}/gen-cpp2")
+set(CONTROL_GEN_NAMES
+  UcacheControl.cpp UcacheControlAsyncClient.cpp
+  UcacheControl_types.cpp UcacheControl_data.cpp
+  UcacheControl_types_binary.cpp UcacheControl_types_compact.cpp
+  UcacheControl_types_serialization.cpp UcacheControl_constants.cpp
+  UcacheControl.h UcacheControlAsyncClient.h UcacheControl_types.h
+)
+set(CONTROL_GEN_FILES)
+foreach(name IN LISTS CONTROL_GEN_NAMES)
+  list(APPEND CONTROL_GEN_FILES "${THRIFT_GEN_DIR}/${name}")
+endforeach()
+add_custom_command(
+  OUTPUT ${CONTROL_GEN_FILES}
+  COMMAND "${THRIFT1}" --gen "mstch_cpp2:stack_arguments,include_prefix=./,types_cpp_splits=0"
+    -I "${DEPS_DIR}/fbthrift"
+    -o "${THRIFT_GEN_ROOT}" "${CMAKE_CURRENT_SOURCE_DIR}/UcacheControl.thrift"
+  DEPENDS "${THRIFT1}" "${CMAKE_CURRENT_SOURCE_DIR}/UcacheControl.thrift"
+    "${DEPS_DIR}/fbthrift/thrift/annotation/cpp.thrift"
+  VERBATIM
+)
+set_source_files_properties(${CONTROL_GEN_FILES} PROPERTIES GENERATED TRUE)
 set(UCACHEBENCH_THRIFT_OPTIONS
   "sync_methods_return_try,json,deprecated_private_fields_for_cpp_ref,disable_custom_type_ordering_if_structure_has_uri,include_prefix=./,types_cpp_splits=0"
 )
@@ -187,6 +208,7 @@ set_source_files_properties(
 add_custom_target(
   ucachebench_thrift_gen
   DEPENDS
+    ${CONTROL_GEN_FILES}
     ${UCACHEBENCH_THRIFT_GEN_FILES}
     ${UCACHEBENCH_SERVICE_THRIFT_GEN_FILES}
 )
@@ -225,7 +247,7 @@ endforeach()
 
 set(THRIFT_GEN_CPP_SOURCES)
 set(THRIFT_GEN_HEADERS)
-foreach(file_path IN LISTS UCACHEBENCH_THRIFT_GEN_FILES UCACHEBENCH_SERVICE_THRIFT_GEN_FILES)
+foreach(file_path IN LISTS UCACHEBENCH_THRIFT_GEN_FILES UCACHEBENCH_SERVICE_THRIFT_GEN_FILES CONTROL_GEN_FILES)
   if(file_path MATCHES "\\.cpp$")
     list(APPEND THRIFT_GEN_CPP_SOURCES "${file_path}")
   else()
@@ -234,7 +256,7 @@ foreach(file_path IN LISTS UCACHEBENCH_THRIFT_GEN_FILES UCACHEBENCH_SERVICE_THRI
 endforeach()
 
 add_library(ucachebench_protocol STATIC
-  Workload.cpp
+  Workload.cpp ControlClient.cpp
   ${PROTOCOL_SOURCES}
   ${PROTOCOL_HEADERS}
   ${THRIFT_GEN_CPP_SOURCES}
