@@ -342,6 +342,7 @@ class AdminConnection {
 
 class UcacheBenchClient {
  public:
+  bool connectToAdmin();
   // Production traffic distribution configuration
   struct TrafficDistribution {
     double getRatio{0.9};
@@ -417,15 +418,25 @@ class UcacheBenchClient {
   }
 
  private:
-  std::string generateKey();
+  std::string serverHost_;
+  uint32_t serverPort_;
+  uint32_t adminPort_;
+  uint32_t warmupSeconds_;
+  std::string generateKey(bool set = false);
   std::string generateValue();
 
   // Production traffic distribution support
   void loadTrafficDistribution(const std::string& configFile);
+  void loadTrafficDistributionJson(const std::string& content);
+  void notifyWarmupDone();
   uint32_t sampleFromPercentiles(double p50, double p75, double p95, double p99)
       const;
 
   TrafficDistribution distribution_;
+  uint64_t residentKeyMin_{0};
+  uint64_t residentKeyCount_{0};
+  uint64_t getKeyCount_{0};
+  uint32_t canonicalKeySize_{24};
 
   // mcrouter operations using UcacheBench service
   // These methods now accept a client pointer for per-thread client usage
