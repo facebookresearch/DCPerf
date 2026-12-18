@@ -696,7 +696,21 @@ int main(int argc, char** argv) {
           FLAGS_num_clients,
           FLAGS_timeout_seconds,
           FLAGS_process_ramp_seconds,
-          FLAGS_full_load_stabilization_seconds);
+          FLAGS_full_load_stabilization_seconds,
+          CalibrationOptions{
+              FLAGS_calibration_target_cpu,
+              FLAGS_calibration_cpu_count,
+              FLAGS_calibration_initial_qps,
+              FLAGS_calibration_interval_seconds,
+              FLAGS_calibration_max_steps,
+              0.01,
+              FLAGS_runtime_client_plan,
+              FLAGS_calibration_host_cpu,
+              FLAGS_max_protocol_error_rate,
+              acceptanceTargetCpu,
+              FLAGS_cpu_acceptance_required,
+              FLAGS_cpu_acceptance_max_cpu,
+              static_cast<uint16_t>(FLAGS_measurement_coordinator_port)});
 
       // Set up phase change callback for metric tracking
       adminServer->setPhaseChangeCallback([server](
@@ -803,6 +817,9 @@ int main(int argc, char** argv) {
     if (FLAGS_verbose) {
       printf("Ensuring UcacheBenchRpcServer has no new connections\n");
     }
+    const auto drainStart = std::chrono::steady_clock::now();
+    printf("THRIFT_SHUTDOWN_START\n");
+    fflush(stdout);
     ucacheBenchRpcServer->ensureAcceptorsShutdown();
 
     if (FLAGS_verbose) {
@@ -810,6 +827,12 @@ int main(int argc, char** argv) {
     }
     ucacheBenchRpcServer->stop();
     ucacheBenchRpcServer.reset();
+    printf(
+        "THRIFT_SHUTDOWN_COMPLETE duration_seconds=%.6f\n",
+        std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - drainStart)
+            .count());
+    fflush(stdout);
     if (FLAGS_verbose) {
       printf("UcacheBenchRpcServer stopped\n");
     }
