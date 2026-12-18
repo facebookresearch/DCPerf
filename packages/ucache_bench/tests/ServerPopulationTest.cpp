@@ -10,8 +10,11 @@
 #include <folly/testing/TestUtil.h>
 #include <fstream>
 
+#include "cea/chips/benchpress/packages/ucache_bench/protocol/ControlClient.h"
+
 #include "cea/chips/benchpress/packages/ucache_bench/protocol/Workload.h"
 #include "cea/chips/benchpress/packages/ucache_bench/server/UcacheBenchServer.h"
+#include "cea/chips/benchpress/packages/ucache_bench/server/UcacheControlHandler.h"
 
 namespace facebook::ucachebench {
 
@@ -100,6 +103,145 @@ TEST(WorkloadTest, HitRatioControlsOnlyGetRange) {
   EXPECT_THROW(
       getRangeSize(84, std::numeric_limits<double>::quiet_NaN()),
       std::invalid_argument);
+}
+
+TEST(UcacheControlTest, ReadinessRequiresEveryExpectedHealthyInstance) {
+  auto now = UcacheControlHandler::Clock::now();
+  UcacheControlHandler handler(
+      2, "server", {{10, 20, 30, 40}, 43, "{}"}, [&]() { return now; });
+  const auto first = handler.registerServer(11212);
+  handler.reportServerWarmup(first, 1024);
+  handler.reportServerReady(first, 100, 84);
+  EXPECT_FALSE(handler.isPartyReady());
+  const auto second = handler.registerServer(11214);
+  handler.reportServerWarmup(second, 1024);
+  EXPECT_FALSE(handler.isPartyReady());
+  handler.reportServerReady(second, 200, 84);
+  EXPECT_TRUE(handler.isPartyReady());
+  now += std::chrono::seconds(61);
+  EXPECT_FALSE(handler.isPartyReady());
+  handler.reportServerHealth(first, 1, 1024);
+  EXPECT_FALSE(handler.isPartyReady());
+  handler.reportServerHealth(second, 1, 1024);
+  EXPECT_TRUE(handler.isPartyReady());
+}
+
+TEST(UcacheControlTest, BalancesAssignmentsAndPreservesResidentSetRange) {
+  UcacheControlHandler handler(2, "server", {{10, 20, 30, 40}, 43, "{}"});
+  for (const auto port : {11212, 11214}) {
+    const auto id = handler.registerServer(port);
+    handler.reportServerWarmup(id, 1024);
+    handler.reportServerReady(id, 100, 84);
+  }
+  ServerAssignment first, second;
+  handler.connectToServer(first, "first-client");
+  handler.connectToServer(second, "second-client");
+  EXPECT_NE(*first.serverId(), *second.serverId());
+  EXPECT_EQ(*first.serverPort() + 1, *first.adminPort());
+  KeyRange range;
+  handler.getKeyRange(range, *first.clientId(), .84);
+  EXPECT_EQ(100, *range.minKey());
+  EXPECT_EQ(199, *range.maxKey());
+  EXPECT_EQ(183, *range.setMaxKey());
+  EXPECT_THROW(handler.registerServer(11216), std::invalid_argument);
+  EXPECT_THROW(handler.getKeyRange(range, 999, .84), std::out_of_range);
+}
+
+TEST(UcacheControlTest, PreferredPortPreservesPlannedInstanceAssignment) {
+  UcacheControlHandler handler(2, "server", {{10, 20, 30, 40}, 43, "{}"});
+  for (const auto port : {11212, 11214}) {
+    const auto id = handler.registerServer(port);
+    handler.reportServerWarmup(id, 1024);
+    handler.reportServerReady(id, 100, 84);
+  }
+  ServerAssignment first, retry;
+  handler.connectToServer(first, "client", 11214);
+  handler.connectToServer(retry, "client", 11214);
+  EXPECT_EQ(11214, *first.serverPort());
+  EXPECT_EQ(*first.clientId(), *retry.clientId());
+  EXPECT_THROW(
+      handler.connectToServer(retry, "unknown", 11216), std::invalid_argument);
+}
+
+TEST(UcacheControlTest, RejectsInvalidLifecycleTransitions) {
+  UcacheControlHandler handler(1, "server", {{10, 20, 30, 40}, 43, "{}"});
+  const auto id = handler.registerServer(11212);
+  EXPECT_THROW(handler.reportServerReady(id, 0, 84), std::invalid_argument);
+  EXPECT_EQ(id, handler.registerServer(11212));
+  handler.reportServerWarmup(id, 1024);
+  EXPECT_THROW(handler.reportServerReady(id, 0, 0), std::invalid_argument);
+  handler.reportServerReady(id, 0, 84);
+  EXPECT_THROW(handler.reportServerWarmup(id, 1024), std::invalid_argument);
+}
+
+TEST(UcacheControlTest, RetriedAssignmentDoesNotConsumeAnotherSlot) {
+  UcacheControlHandler handler(2, "server", {{10, 20, 30, 40}, 43, "{}"});
+  for (const auto port : {11212, 11214}) {
+    const auto id = handler.registerServer(port);
+    handler.reportServerWarmup(id, 1024);
+    handler.reportServerWarmup(id, 1024);
+    handler.reportServerReady(id, 100, 84);
+    handler.reportServerReady(id, 100, 84);
+  }
+  ServerAssignment first, retry, second;
+  EXPECT_THROW(handler.connectToServer(first, ""), std::invalid_argument);
+  handler.connectToServer(first, "first-client");
+  handler.connectToServer(retry, "first-client");
+  handler.connectToServer(second, "second-client");
+  EXPECT_EQ(*first.clientId(), *retry.clientId());
+  EXPECT_EQ(*first.serverId(), *retry.serverId());
+  EXPECT_NE(*first.serverId(), *second.serverId());
+}
+
+TEST(ControlRetryTest, RecoversAfterTransientTimeout) {
+  unsigned attempts = 0;
+  unsigned reconnects = 0;
+  std::vector<int64_t> delays;
+  const auto result = retryControlRpc(
+      "test",
+      [&]() {
+        if (++attempts < 3) {
+          throw apache::thrift::transport::TTransportException("timeout");
+        }
+        return 42;
+      },
+      [&]() { ++reconnects; },
+      [&](auto delay) { delays.push_back(delay.count()); });
+  EXPECT_EQ(42, result);
+  EXPECT_EQ(3, reconnects);
+  EXPECT_EQ((std::vector<int64_t>{1, 2}), delays);
+}
+
+TEST(ControlRetryTest, ExhaustsFiveRetriesWithCappedBackoff) {
+  unsigned attempts = 0;
+  std::vector<int64_t> delays;
+  EXPECT_THROW(
+      retryControlRpc(
+          "test",
+          [&]() {
+            ++attempts;
+            throw apache::thrift::transport::TTransportException("timeout");
+          },
+          []() {},
+          [&](auto delay) { delays.push_back(delay.count()); }),
+      apache::thrift::transport::TTransportException);
+  EXPECT_EQ(6, attempts);
+  EXPECT_EQ((std::vector<int64_t>{1, 2, 4, 8, 10}), delays);
+}
+
+TEST(ControlRetryTest, DoesNotRetryApplicationErrors) {
+  unsigned attempts = 0;
+  EXPECT_THROW(
+      retryControlRpc(
+          "test",
+          [&]() {
+            ++attempts;
+            throw std::invalid_argument("invalid request");
+          },
+          []() {},
+          [](auto) { FAIL() << "Application errors must not sleep"; }),
+      std::invalid_argument);
+  EXPECT_EQ(1, attempts);
 }
 
 TEST(ServerPopulationTest, AdvertisedKeysAreResidentAfterParallelFill) {
