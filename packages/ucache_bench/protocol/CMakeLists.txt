@@ -234,6 +234,7 @@ foreach(file_path IN LISTS UCACHEBENCH_THRIFT_GEN_FILES UCACHEBENCH_SERVICE_THRI
 endforeach()
 
 add_library(ucachebench_protocol STATIC
+  Workload.cpp
   ${PROTOCOL_SOURCES}
   ${PROTOCOL_HEADERS}
   ${THRIFT_GEN_CPP_SOURCES}
