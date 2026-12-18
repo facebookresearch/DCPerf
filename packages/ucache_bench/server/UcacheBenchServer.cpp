@@ -14,6 +14,13 @@
 #include <folly/portability/GFlags.h>
 #include <time.h>
 #include <chrono>
+#include <stdexcept>
+
+#ifdef OSS_BUILD
+#include "../protocol/Workload.h"
+#else
+#include "cea/chips/benchpress/packages/ucache_bench/protocol/Workload.h"
+#endif
 
 #include <folly/fibers/Baton.h>
 #include <folly/fibers/FiberManager.h>
@@ -62,6 +69,112 @@ UcacheBenchServer::UcacheBenchServer(const UcacheBenchConfig& config)
 
 UcacheBenchServer::~UcacheBenchServer() {
   stopPeriodicStats();
+}
+
+uint64_t UcacheBenchServer::populate(
+    uint64_t keyMin,
+    const ObjectSizeDistribution& distribution,
+    uint32_t workers,
+    double fillFraction,
+    const std::atomic<bool>& cancelled) {
+  if (workers == 0 || !std::isfinite(fillFraction) || fillFraction <= 0 ||
+      fillFraction > 1 || config_.navy_cache_size_mb != 0) {
+    throw std::invalid_argument("Invalid DRAM population configuration");
+  }
+  const auto started = std::chrono::steady_clock::now();
+  const auto poolSize = cache_->getPoolStats(poolId_).poolUsableSize;
+  const auto& classes = cache_->getPool(poolId_).getAllocSizes();
+  PopulationPlan plan(
+      std::vector<uint32_t>(classes.begin(), classes.end()),
+      facebook::cachelib::Slab::kSize,
+      static_cast<uint64_t>(poolSize * fillFraction));
+  const auto key = numberedKey(keyMin, distribution.keySize);
+  const auto keyOverhead = CacheAllocator::Item::getRequiredSize(key, 0);
+  for (uint64_t id = keyMin; !cancelled.load(); ++id) {
+    if (!plan.add(keyOverhead + distribution.sizeForKey(id))) {
+      break;
+    }
+    if (plan.keys() % 10'000'000 == 0) {
+      printf("SERVER_POPULATION_PLANNING keys=%lu\n", plan.keys());
+      fflush(stdout);
+    }
+  }
+  if (cancelled.load() || plan.keys() == 0) {
+    throw std::runtime_error("Server population cancelled or empty");
+  }
+  const auto planned = std::chrono::steady_clock::now();
+  std::atomic<uint64_t> next{0};
+  std::atomic<uint64_t> completed{0};
+  std::atomic<bool> failed{false};
+  std::exception_ptr error;
+  std::mutex errorMutex;
+  std::vector<std::thread> threads;
+  threads.reserve(workers);
+  for (uint32_t worker = 0; worker < workers; ++worker) {
+    threads.emplace_back([&, worker]() {
+      try {
+        const auto value =
+            makeCompressibleValue(65000, workloadHash(keyMin + worker));
+        while (!cancelled.load() && !failed.load()) {
+          constexpr uint64_t batchSize = 4096;
+          const uint64_t begin = next.fetch_add(batchSize);
+          if (begin >= plan.keys()) {
+            break;
+          }
+          const uint64_t end = std::min(begin + batchSize, plan.keys());
+          for (uint64_t offset = begin; offset < end; ++offset) {
+            const auto id = keyMin + offset;
+            const auto itemKey = numberedKey(id, distribution.keySize);
+            const auto size = distribution.sizeForKey(id);
+            auto item = cache_->allocate(poolId_, itemKey, size);
+            if (!item) {
+              throw std::runtime_error("Allocation failed during population");
+            }
+            const auto valueOffset =
+                workloadHash(id + 1) % (value.size() - size + 1);
+            std::copy_n(
+                value.data() + valueOffset, size, item->getMemoryAs<char>());
+            cache_->insertOrReplace(item);
+          }
+          completed.fetch_add(end - begin);
+        }
+      } catch (...) {
+        std::lock_guard<std::mutex> lock(errorMutex);
+        if (!error) {
+          error = std::current_exception();
+        }
+        failed.store(true);
+      }
+    });
+  }
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  if (error) {
+    std::rethrow_exception(error);
+  }
+  const auto stats = cache_->getPoolStats(poolId_);
+  if (cancelled.load() || completed.load() != plan.keys() ||
+      stats.numItems() != plan.keys() || stats.numEvictions() != 0) {
+    throw std::runtime_error("Population did not preserve the resident range");
+  }
+  const double planningSeconds =
+      std::chrono::duration<double>(planned - started).count();
+  const double seconds =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - started)
+          .count();
+  printf(
+      "SERVER_POPULATION_RESULT key_min=%lu num_keys=%lu memory_bytes=%lu "
+      "free_bytes=%lu evictions=%lu planning_seconds=%.3f total_seconds=%.3f\n",
+      keyMin,
+      plan.keys(),
+      poolSize,
+      stats.freeMemoryBytes(),
+      stats.numEvictions(),
+      planningSeconds,
+      seconds);
+  fflush(stdout);
+  return plan.keys();
 }
 
 void UcacheBenchServer::setupCacheLib() {
@@ -1230,6 +1343,7 @@ void UcacheBenchServer::printFinalResults(double benchmarkDurationSec) const {
     printf("  Total ops:    %lu\n", warmupTotalOps);
     printf("\n");
   }
+  fflush(stdout);
 }
 
 void UcacheBenchServer::startPeriodicStats(uint32_t intervalSec) {
