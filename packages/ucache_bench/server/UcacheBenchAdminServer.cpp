@@ -43,6 +43,95 @@ CpuTimes parseCpuTimes(const std::string& line) {
 
 namespace {
 
+int64_t wallTimeNs() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+std::string coordinatorRequest(
+    uint16_t coordinatorPort,
+    const std::string& request) {
+  const int fd = socket(AF_INET6, SOCK_STREAM, 0);
+  if (fd < 0) {
+    throw std::runtime_error("Cannot create measurement barrier socket");
+  }
+  struct CloseSocket {
+    explicit CloseSocket(int descriptor) : fd(descriptor) {}
+    CloseSocket(const CloseSocket&) = delete;
+    CloseSocket& operator=(const CloseSocket&) = delete;
+    CloseSocket(CloseSocket&&) = delete;
+    CloseSocket& operator=(CloseSocket&&) = delete;
+    int fd;
+    ~CloseSocket() {
+      close(fd);
+    }
+  } closeSocket{fd};
+  timeval timeout{5, 0};
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+  sockaddr_in6 address{};
+  address.sin6_family = AF_INET6;
+  address.sin6_addr = in6addr_loopback;
+  address.sin6_port = htons(coordinatorPort);
+  if (connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) !=
+      0) {
+    throw std::runtime_error("Cannot connect to measurement barrier");
+  }
+  size_t offset = 0;
+  while (offset < request.size()) {
+    const auto sent = send(
+        fd, request.data() + offset, request.size() - offset, MSG_NOSIGNAL);
+    if (sent <= 0) {
+      throw std::runtime_error("Cannot send measurement barrier request");
+    }
+    offset += static_cast<size_t>(sent);
+  }
+  std::string response;
+  char byte = 0;
+  while (response.size() < 64 * 1024 && recv(fd, &byte, 1, 0) == 1 &&
+         byte != '\n') {
+    response.push_back(byte);
+  }
+  if (response.empty() || response.size() == 64 * 1024 || byte != '\n') {
+    throw std::runtime_error("Invalid measurement coordinator response");
+  }
+  return response;
+}
+
+std::chrono::system_clock::time_point coordinatedMeasurementStart(
+    uint16_t coordinatorPort,
+    uint16_t serverPort,
+    uint32_t guardSeconds,
+    uint32_t maxWaitSeconds,
+    const std::atomic<bool>& running,
+    const std::function<void(const std::string&)>& reportProgress) {
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(maxWaitSeconds);
+  const auto request =
+      fmt::format("READY {} {} {}\n", serverPort, guardSeconds, maxWaitSeconds);
+  while (running.load()) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      throw std::runtime_error("Measurement barrier total wait exceeded");
+    }
+    const auto response = coordinatorRequest(coordinatorPort, request);
+    if (response.starts_with("BARRIER_PROGRESS ")) {
+      reportProgress(response);
+    } else {
+      std::istringstream input(response);
+      std::string marker;
+      int64_t timestamp;
+      if (!(input >> marker >> timestamp) || marker != "MEASUREMENT_START") {
+        throw std::runtime_error("Measurement barrier failed: " + response);
+      }
+      return std::chrono::system_clock::time_point(
+          std::chrono::nanoseconds(timestamp));
+    }
+    std::this_thread::sleep_for(std::chrono::seconds(5));
+  }
+  throw std::runtime_error("Measurement barrier interrupted");
+}
+
 CpuTimes readHostCpuTimes() {
   std::ifstream input("/proc/stat");
   std::string line;
@@ -808,8 +897,44 @@ void UcacheBenchAdminServer::transitionToBenchmark() {
       calibration_.targetCpu > 0
           ? kMeasurementStartGuardSeconds
           : measurementStartDelaySeconds(fullLoadStabilizationSeconds_));
-  const auto wallStart =
-      std::chrono::system_clock::now() + measurementStartDelay;
+  auto wallStart = std::chrono::system_clock::now() + measurementStartDelay;
+  if (calibration_.measurementCoordinatorPort > 0) {
+    const auto idleTimeout =
+        static_cast<uint64_t>(calibration_.intervalSeconds) + 35;
+    const auto maxWait = std::min<uint64_t>(
+        calibrationBarrierTimeoutSeconds(
+            calibration_.intervalSeconds, calibration_.maxSteps),
+        timeoutSeconds_ > 0 ? timeoutSeconds_
+                            : std::numeric_limits<uint32_t>::max());
+    if (idleTimeout > std::numeric_limits<uint32_t>::max() ||
+        maxWait < idleTimeout ||
+        maxWait > std::numeric_limits<uint32_t>::max()) {
+      throw std::runtime_error("Invalid measurement barrier timeout");
+    }
+    broadcast(
+        fmt::format(
+            "MEASUREMENT_WAIT {} {} {}", idleTimeout, maxWait, wallTimeNs()));
+    printf(
+        "BARRIER_WAIT server_port=%u wall_time_ns=%ld max_wait_seconds=%lu\n",
+        port_ - 1,
+        wallTimeNs(),
+        maxWait);
+    fflush(stdout);
+    wallStart = coordinatedMeasurementStart(
+        calibration_.measurementCoordinatorPort,
+        port_ - 1,
+        static_cast<uint32_t>(measurementStartDelay.count()),
+        static_cast<uint32_t>(maxWait),
+        running_,
+        [this](const auto& progress) {
+          printf(
+              "BARRIER_EVENT server_port=%u %s\n", port_ - 1, progress.c_str());
+          fflush(stdout);
+          broadcast(
+              "MEASUREMENT_PROGRESS " +
+              progress.substr(std::string("BARRIER_PROGRESS ").size()));
+        });
+  }
   const auto steadyStart = std::chrono::steady_clock::now() +
       (wallStart - std::chrono::system_clock::now());
   const auto duration =
@@ -906,12 +1031,14 @@ CalibrationObservation UcacheBenchAdminServer::observeCalibration(
     uint32_t settleSeconds) {
   const uint64_t notificationTimeout =
       static_cast<uint64_t>(settleSeconds) + calibration_.intervalSeconds + 30;
+  reportCalibrationProgress("settling", qps);
   broadcast(
       "OFFERED_QPS " + std::to_string(qps) + " " +
       std::to_string(notificationTimeout));
   if (!waitCalibrationSeconds(settleSeconds)) {
     throw std::runtime_error("Calibration interrupted");
   }
+  reportCalibrationProgress("sampling", qps);
   const auto beforeHealth = sampleCalibrationHealth();
   const auto beforeHost = readHostCpuTimes();
   const auto beforeCpu = std::clock();
@@ -935,6 +1062,46 @@ CalibrationObservation UcacheBenchAdminServer::observeCalibration(
           (afterHost.total - beforeHost.total),
       beforeHealth,
       afterHealth);
+}
+
+void UcacheBenchAdminServer::reportCalibrationProgress(
+    const char* phase,
+    uint64_t qps,
+    double processCpu,
+    const std::string& reason) const {
+  const auto timestamp = wallTimeNs();
+  const auto logicalQps = qps * numExpectedClients_;
+  auto singleLineReason = reason;
+  std::replace(singleLineReason.begin(), singleLineReason.end(), '\n', ' ');
+  std::replace(singleLineReason.begin(), singleLineReason.end(), '\r', ' ');
+  const auto event = fmt::format(
+      "CALIBRATION_EVENT server_port={} wall_time_ns={} step={} phase={} logical_qps={} process_cpu={} reason={}",
+      port_ - 1,
+      timestamp,
+      calibrationStep_,
+      phase,
+      logicalQps,
+      processCpu,
+      singleLineReason);
+  printf("%s\n", event.c_str());
+  fflush(stdout);
+  if (calibration_.measurementCoordinatorPort > 0) {
+    const auto response = coordinatorRequest(
+        calibration_.measurementCoordinatorPort,
+        fmt::format(
+            "PROGRESS {} {} {} {} {} {} {}\n",
+            port_ - 1,
+            calibrationStep_,
+            phase,
+            timestamp,
+            logicalQps,
+            processCpu,
+            singleLineReason));
+    if (response != "OK") {
+      throw std::runtime_error(
+          "Calibration progress report failed: " + response);
+    }
+  }
 }
 
 CalibrationObservation calibrationObservation(
@@ -1022,7 +1189,7 @@ void UcacheBenchAdminServer::logCalibrationObservation(
   printf(
       "%s step=%u logical_qps=%llu process_cpu=%.6f host_cpu=%.6f "
       "criterion=%s target_cpu=%.6f scheduled=%llu dropped=%llu errors=%llu "
-      "delivered=%llu delivered_qps=%.6f client_saturated=%s\n",
+      "delivered=%llu delivered_qps=%.6f client_saturated=%s server_port=%u wall_time_ns=%ld\n",
       phase,
       step,
       static_cast<unsigned long long>(qps * numExpectedClients_),
@@ -1035,7 +1202,9 @@ void UcacheBenchAdminServer::logCalibrationObservation(
       static_cast<unsigned long long>(observation.health.errors),
       static_cast<unsigned long long>(observation.health.delivered),
       observation.deliveredQps,
-      calibrationClientLimited(observation) ? "true" : "false");
+      calibrationClientLimited(observation) ? "true" : "false",
+      port_ - 1,
+      wallTimeNs());
   fflush(stdout);
 }
 
@@ -1048,7 +1217,9 @@ ValidatedCalibrationRate UcacheBenchAdminServer::validateCalibrationRate(
   bool saturated = false;
   double lastCpu = 0;
   for (uint32_t attempt = 0; attempt < calibration_.maxSteps; ++attempt) {
+    calibrationStep_ = attempt + 1;
     const auto observation = observeCalibration(qps, recovering ? 60 : 5);
+    reportCalibrationProgress("sample-complete", qps, observation.processCpu);
     const bool healthy =
         calibrationHealthy(observation, calibration_.maxProtocolErrorRate);
     saturated = saturated || calibrationClientLimited(observation);
@@ -1092,6 +1263,7 @@ void UcacheBenchAdminServer::calibrationLoop() {
     const char* criterion = calibration_.hostCpu ? "host_cpu" : "process_cpu";
     const auto validated = validateCalibrationRate(calibration_.initialQps);
     const auto qps = validated.qps;
+    reportCalibrationProgress("calibrated", qps);
     broadcast("OFFERED_QPS " + std::to_string(qps));
     printf(
         "CALIBRATION_RESULT criterion=%s target_cpu=%.6f "
@@ -1105,6 +1277,14 @@ void UcacheBenchAdminServer::calibrationLoop() {
     transitionToBenchmark();
   } catch (const std::exception& error) {
     fprintf(stderr, "CALIBRATION_FAILED %s\n", error.what());
+    try {
+      reportCalibrationProgress("failed", 0, -1, error.what());
+    } catch (const std::exception& progressError) {
+      fprintf(
+          stderr,
+          "CALIBRATION_PROGRESS_REPORT_FAILED %s\n",
+          progressError.what());
+    }
     requestShutdown();
     completionCv_.notify_all();
   }
