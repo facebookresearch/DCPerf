@@ -10,6 +10,7 @@ import errno
 import json
 import os
 import pathlib
+import shlex
 import signal
 import socket
 import socketserver
@@ -32,6 +33,63 @@ from cea.chips.benchpress.packages.ucache_bench.sizing import (
     calculate_hash_power,
     HardwareTopology,
 )
+
+
+class ClientInstructionsTest(unittest.TestCase):
+    def test_entrypoint_selection_in_benchmark_root(self):
+        for files, expected in (
+            (("benchpress",), "./benchpress"),
+            (("benchpress_cli.py",), "./benchpress_cli.py"),
+            (("benchpress", "benchpress_cli.py"), "./benchpress"),
+            ((), "./benchpress_cli.py"),
+        ):
+            with self.subTest(files=files), tempfile.TemporaryDirectory() as directory:
+                root = pathlib.Path(directory)
+                for name in files:
+                    (root / name).touch()
+                if "benchpress" not in files:
+                    (root / "benchpress").mkdir()
+                args = init_parser().parse_args(["server", "--num-client-hosts=2"])
+                with (
+                    patch.dict(os.environ, {"BENCHPRESS_ROOT": str(root)}),
+                    patch.object(
+                        runtime.socket, "getfqdn", return_value="server.example"
+                    ),
+                ):
+                    runtime.write_instructions(args, root / "artifacts")
+                lines = (
+                    (root / "artifacts/client_instructions.txt")
+                    .read_text()
+                    .splitlines()
+                )
+                command = shlex.split(lines[2])
+                self.assertEqual(expected, command[0])
+                self.assertEqual(
+                    ["run", "ucache_bench_memory", "-r", "client", "-i"], command[1:6]
+                )
+                self.assertEqual(
+                    {
+                        "server_host": "server.example",
+                        "server_port": args.port,
+                        "admin_port": args.admin_port,
+                        "autosize_client": 1,
+                    },
+                    json.loads(command[6]),
+                )
+                self.assertIn("EACH of 2", lines[1])
+
+    def test_current_directory_is_used_without_root_override(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            (root / "benchpress").touch()
+            args = init_parser().parse_args(["server"])
+            with (
+                patch.dict(os.environ, {}, clear=True),
+                patch.object(runtime.os, "getcwd", return_value=str(root)),
+            ):
+                runtime.write_instructions(args, root / "artifacts")
+            instructions = (root / "artifacts/client_instructions.txt").read_text()
+            self.assertIn("./benchpress run ucache_bench_memory", instructions)
 
 
 class ServerGroupBindTest(unittest.TestCase):
