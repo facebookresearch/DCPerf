@@ -10,18 +10,27 @@ import errno
 import json
 import os
 import pathlib
+import signal
 import socket
 import socketserver
 import sys
 import tempfile
+import threading
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import call, MagicMock, patch
 
 from cea.chips.benchpress.packages.ucache_bench import runtime
+from cea.chips.benchpress.packages.ucache_bench.run import init_parser
 from cea.chips.benchpress.packages.ucache_bench.runtime import (
     client_health,
+    resolve_server,
     source_addresses,
     wait_for_source_addresses,
+)
+from cea.chips.benchpress.packages.ucache_bench.sizing import (
+    calculate_cache_mib,
+    calculate_hash_power,
+    HardwareTopology,
 )
 
 
@@ -142,6 +151,380 @@ THRIFT_SHUTDOWN_START
         )
         self.assertFalse(result["shutdown"]["warning"])
         self.assertEqual(0.125, result["shutdown"]["duration_seconds"])
+
+
+class RuntimeSizingTest(unittest.TestCase):
+    def resolve(self, topology, overrides=()):
+        args = init_parser().parse_args(
+            ["server", "--autosize=1", "--memory-mb=0", "--hash-power=0", *overrides]
+        )
+        with patch(
+            "cea.chips.benchpress.packages.ucache_bench.runtime.sizing.detect_hardware",
+            return_value=topology,
+        ):
+            result = resolve_server(args)
+        return args, result
+
+    def test_resources_use_visible_host_topology(self):
+        topology = HardwareTopology(252, 126, 320000)
+        args, result = self.resolve(topology)
+        self.assertEqual(args.memory_mb, calculate_cache_mib(topology.memory_mib))
+        self.assertEqual(args.hash_power, calculate_hash_power(args.memory_mb))
+        self.assertEqual(args.rpc_io_threads, topology.logical_cpus)
+        self.assertEqual(result["client_plan"]["params"]["key_count"], 174_701_491)
+        self.assertEqual(result["server"]["target_hit_ratio"], 0.84)
+
+    def test_resource_validation_includes_lock_power_and_shards(self):
+        for override in ("--hashtable-lock-power=-3", "--cachelib-num-shards=-1"):
+            with (
+                self.subTest(override=override),
+                self.assertRaisesRegex(ValueError, "non-negative"),
+            ):
+                self.resolve(HardwareTopology(52, 26, 65536), [override])
+
+    def test_explicit_client_shape_is_not_silently_rounded(self):
+        for overrides, message in (
+            (
+                ["--client-processes=10", "--num-client-hosts=4", "--num-clients=10"],
+                "client-processes must divide",
+            ),
+            (
+                [
+                    "--client-processes=10",
+                    "--num-client-hosts=2",
+                    "--client-proxies=8",
+                    "--total-connections=101",
+                ],
+                "total-connections must divide",
+            ),
+        ):
+            with (
+                self.subTest(overrides=overrides),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                self.resolve(HardwareTopology(52, 26, 65536), overrides)
+        args, result = self.resolve(HardwareTopology(52, 26, 65536))
+        plan = result["client_plan"]
+        self.assertEqual(args.client_processes, args.num_clients)
+        self.assertEqual(args.client_proxies, plan["params"]["num_proxies"])
+        self.assertEqual(
+            args.total_connections,
+            args.num_clients
+            * args.client_proxies
+            * (plan["params"]["additional_fanout"] + 1),
+        )
+
+    def test_timeout_covers_calibration_and_full_measurement(self):
+        for extra, minimum in (
+            ([], 7200 + 10 * (60 + 900 + 20)),
+            (["--fixed-qps=3200000", "--client-processes=32"], 7200),
+        ):
+            args, result = self.resolve(
+                HardwareTopology(316, 158, 1040000, 2),
+                [
+                    "--warmup-seconds=60",
+                    "--duration-seconds=7200",
+                    "--timeout-seconds=10",
+                    "--calibration-interval-seconds=900",
+                    *extra,
+                ],
+            )
+            self.assertGreater(args.timeout_seconds, minimum)
+            self.assertEqual(
+                args.timeout_seconds, result["client_plan"]["timeout_seconds"]
+            )
+
+    def test_factor_override_and_explicit_key_range(self):
+        topology = HardwareTopology(252, 126, 320000)
+        _, uncorrected = self.resolve(topology, ["--key-range-factor=1"])
+        _, explicit = self.resolve(
+            topology, ["--key-range-factor=0.8", "--key-count=123456"]
+        )
+        self.assertEqual(uncorrected["client_plan"]["params"]["key_count"], 194112768)
+        self.assertEqual(explicit["client_plan"]["params"]["key_count"], 123456)
+
+    def test_error_limit_is_published_to_clients(self):
+        _, result = self.resolve(
+            HardwareTopology(52, 26, 65536), ["--max-protocol-error-rate=0.01"]
+        )
+        self.assertEqual(result["server"]["max_protocol_error_rate"], 0.01)
+        self.assertEqual(result["client_plan"]["max_protocol_error_rate"], 0.01)
+
+    def test_invalid_error_limit_is_rejected(self):
+        for rate in ("-0.1", "1.1", "nan", "inf", "invalid"):
+            with self.subTest(rate=rate), patch("sys.stderr"):
+                with self.assertRaises(SystemExit):
+                    init_parser().parse_args(
+                        ["server", f"--max-protocol-error-rate={rate}"]
+                    )
+
+    def test_memory_override_resizes_default_key_count(self):
+        _, result = self.resolve(
+            HardwareTopology(316, 158, 1040000, 2), ["--memory-mb=65536"]
+        )
+        self.assertEqual(result["client_plan"]["params"]["key_count"], 53_147_453)
+
+    def test_selected_profile_sizes_keys_and_is_published_to_clients(self):
+        profile = "./packages/ucache_bench/traffic_dist.json"
+        _, result = self.resolve(
+            HardwareTopology(316, 158, 1040000, 2),
+            ["--memory-mb=65536", f"--distribution-config={profile}"],
+        )
+        params = result["client_plan"]["params"]
+        self.assertEqual(params["distribution_config"], profile)
+        self.assertEqual(params["key_count"], 53_147_453)
+
+    def test_target_hit_ratio_override_and_explicit_range(self):
+        topology = HardwareTopology(252, 126, 320000)
+        _, sized = self.resolve(topology, ["--target-hit-ratio=1"])
+        _, explicit = self.resolve(
+            topology, ["--target-hit-ratio=0.5", "--key-count=123456"]
+        )
+        self.assertEqual(sized["client_plan"]["params"]["key_count"], 146_749_252)
+        self.assertEqual(explicit["client_plan"]["params"]["key_count"], 123456)
+
+    def test_invalid_target_hit_ratio_is_rejected_with_key_override(self):
+        for ratio in ("0", "-1", "1.1", "nan", "inf"):
+            with self.subTest(ratio=ratio):
+                with self.assertRaisesRegex(ValueError, "target-hit-ratio"):
+                    self.resolve(
+                        HardwareTopology(252, 126, 320000),
+                        [f"--target-hit-ratio={ratio}", "--key-count=123456"],
+                    )
+
+    def test_selected_profile_preserves_explicit_key_count(self):
+        _, result = self.resolve(
+            HardwareTopology(252, 126, 320000),
+            [
+                "--distribution-config=./packages/ucache_bench/traffic_dist.json",
+                "--key-count=123456",
+            ],
+        )
+        self.assertEqual(result["client_plan"]["params"]["key_count"], 123456)
+
+    def test_missing_profile_is_rejected_before_server_launch(self):
+        with self.assertRaises(FileNotFoundError):
+            self.resolve(
+                HardwareTopology(252, 126, 320000),
+                ["--distribution-config=/nonexistent/ucache-profile.json"],
+            )
+
+    def test_explicit_resource_overrides_are_preserved(self):
+        args, result = self.resolve(
+            HardwareTopology(316, 158, 1040000, 2),
+            [
+                "--memory-mb=65536",
+                "--hash-power=27",
+                "--rpc-io-threads=64",
+                "--key-count=100000",
+                "--aggregate-qps=3200000",
+                "--client-processes=32",
+            ],
+        )
+        self.assertEqual(
+            (args.memory_mb, args.hash_power, args.rpc_io_threads), (65536, 27, 64)
+        )
+        self.assertEqual(result["client_plan"]["params"]["key_count"], 100000)
+        self.assertEqual(result["client_plan"]["params"]["open_loop_qps"], 100000)
+
+    def test_extreme_selects_cpu_target(self):
+        args, _ = self.resolve(HardwareTopology(64, 32, 64000), ["--variant=extreme"])
+        self.assertEqual(args.target_cpu, 0.695)
+        self.assertEqual(args.cpu_criterion, "process")
+
+    def test_production_process_cpu_bands_and_sampling(self):
+        args, result = self.resolve(HardwareTopology(52, 26, 65536))
+        self.assertEqual(args.cpu_criterion, "process")
+        self.assertEqual(args.target_cpu, 0.495)
+        self.assertEqual(args.cpu_acceptance_min, 0.49)
+        self.assertEqual(args.cpu_acceptance_max, 0.52)
+        self.assertEqual(args.calibration_interval_seconds, 60)
+        self.assertEqual(args.calibration_max_steps, 10)
+        self.assertEqual(result["server"]["cpu_acceptance_max"], 0.52)
+
+    def test_cpu_acceptance_overrides_are_independent_of_calibration(self):
+        args, _ = self.resolve(
+            HardwareTopology(52, 26, 65536),
+            ["--cpu-acceptance-min=0.48", "--cpu-acceptance-max=0.53"],
+        )
+        self.assertEqual(args.target_cpu, 0.495)
+        self.assertEqual(
+            (args.cpu_acceptance_min, args.cpu_acceptance_max), (0.48, 0.53)
+        )
+
+    def test_invalid_cpu_acceptance_bounds_are_rejected(self):
+        for overrides in (
+            ["--cpu-acceptance-min=nan"],
+            ["--cpu-acceptance-max=inf"],
+            ["--cpu-acceptance-min=-0.1"],
+            ["--cpu-acceptance-max=1.1"],
+            ["--cpu-acceptance-min=0.53"],
+            ["--cpu-acceptance-min=0.52", "--cpu-acceptance-max=0.49"],
+        ):
+            with self.subTest(overrides=overrides):
+                with self.assertRaisesRegex(ValueError, "CPU acceptance"):
+                    self.resolve(HardwareTopology(52, 26, 65536), overrides)
+
+    def test_fixed_rate_disables_calibration_and_preserves_load_plan(self):
+        args, result = self.resolve(
+            HardwareTopology(316, 158, 1040000, 2),
+            ["--fixed-qps=3200000", "--client-processes=32"],
+        )
+        plan = result["client_plan"]
+        self.assertEqual(args.auto_calibrate, 0)
+        self.assertEqual(args.aggregate_qps, 3200000)
+        self.assertEqual(args.target_cpu, 0.495)
+        self.assertEqual(plan["load_mode"], "fixed")
+        self.assertEqual(plan["aggregate_offered_qps"], 3200000)
+        self.assertEqual(plan["params"]["open_loop_qps"], 100000)
+        self.assertEqual(plan["params"]["duration_seconds"], 240)
+        self.assertEqual(plan["max_protocol_error_rate"], 0.002)
+
+    def test_invalid_fixed_rates_are_rejected(self):
+        for overrides, message in (
+            (["--fixed-qps=-1"], "non-negative"),
+            (["--fixed-qps=3200000", "--aggregate-qps=3200000"], "not both"),
+            (["--fixed-qps=3200001"], "divide evenly"),
+            (["--fixed-qps=32"], "one arrival"),
+        ):
+            with self.subTest(overrides=overrides):
+                with self.assertRaisesRegex(ValueError, message):
+                    self.resolve(
+                        HardwareTopology(316, 158, 1040000, 2),
+                        ["--client-processes=32", *overrides],
+                    )
+
+    def test_production_retains_reference_proxy_topology(self):
+        for topology, processes, proxies, fanout in (
+            (HardwareTopology(252, 126, 321232), 16, 80, 171),
+            (HardwareTopology(316, 158, 1034673, 2), 20, 32, 343),
+        ):
+            with self.subTest(topology=topology):
+                args, result = self.resolve(topology)
+                plan = result["client_plan"]
+                self.assertEqual(plan["hosts"], 1)
+                self.assertEqual(plan["processes"], processes)
+                self.assertEqual(plan["params"]["num_proxies"], proxies)
+                self.assertEqual(plan["params"]["additional_fanout"], fanout)
+                self.assertEqual(args.num_clients, processes)
+
+    def test_extreme_derives_host_count_and_preserves_overrides(self):
+        topology = HardwareTopology(252, 126, 321232)
+        _, result = self.resolve(topology, ["--variant=extreme"])
+        self.assertEqual(result["client_plan"]["hosts"], 3)
+        self.assertEqual(result["client_plan"]["processes"], 8)
+        _, result = self.resolve(
+            topology,
+            ["--num-client-hosts=2", "--client-processes=32", "--client-proxies=8"],
+        )
+        self.assertEqual(result["client_plan"]["hosts"], 2)
+        self.assertEqual(result["client_plan"]["processes"], 16)
+        self.assertEqual(result["client_plan"]["params"]["num_proxies"], 8)
+
+    def test_cxl_capacity_and_interleave_are_autosized(self):
+        topology = HardwareTopology(316, 158, 1034673, 2)
+        args, _ = self.resolve(topology)
+        self.assertEqual(args.memory_mb, 751424)
+        self.assertEqual(args.hash_power, 31)
+        self.assertEqual(args.server_numa_interleave, 1)
+        args, _ = self.resolve(topology, ["--server-numa-interleave=0"])
+        self.assertEqual(args.server_numa_interleave, 0)
+
+    def test_v2_profile_remains_an_explicit_option(self):
+        _, result = self.resolve(
+            HardwareTopology(252, 126, 320000),
+            ["--distribution-config=./packages/ucache_bench/traffic_dist_v2.json"],
+        )
+        self.assertEqual(result["client_plan"]["params"]["key_count"], 102425704)
+
+    def test_connections_divide_across_clients_and_proxies(self):
+        args, result = self.resolve(
+            HardwareTopology(316, 158, 1040000, 2), ["--num-client-hosts=3"]
+        )
+        plan = result["client_plan"]
+        params = plan["params"]
+        self.assertEqual(args.num_clients, plan["processes"] * plan["hosts"])
+        connections = (
+            args.num_clients * params["num_proxies"] * (params["additional_fanout"] + 1)
+        )
+        self.assertGreaterEqual(connections, 220000)
+        self.assertLessEqual(
+            params["num_proxies"] * (params["additional_fanout"] + 1), 32768
+        )
+
+    def test_mismatched_registration_count_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "must equal"):
+            self.resolve(HardwareTopology(64, 32, 64000), ["--num-clients=3"])
+
+
+class InstructionPublicationTest(unittest.TestCase):
+    def test_write_error_is_not_retried_as_connection_failure(self):
+        args = argparse.Namespace(admin_port=1234)
+        with (
+            patch.object(runtime.socket, "create_connection") as connection,
+            patch.object(
+                runtime, "write_instructions", side_effect=PermissionError("read-only")
+            ),
+        ):
+            with self.assertRaisesRegex(PermissionError, "read-only"):
+                runtime.publish_when_ready(
+                    args, pathlib.Path("unused"), threading.Event()
+                )
+        connection.assert_called_once()
+
+
+class ClientCleanupTest(unittest.TestCase):
+    def test_second_sigterm_does_not_interrupt_address_and_log_cleanup(self):
+        plan = {
+            "processes": 1,
+            "timeout_seconds": 10,
+            "interface": "eth0",
+            "params": {},
+        }
+        old_handler = signal.getsignal(signal.SIGTERM)
+        child = MagicMock()
+        child.pid = 999999999
+        waits = 0
+
+        def wait(**kwargs):
+            nonlocal waits
+            waits += 1
+            if waits == 1:
+                raise KeyboardInterrupt()
+            os.kill(os.getpid(), signal.SIGTERM)
+            return 0
+
+        child.wait.side_effect = wait
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            (root / "client").mkdir()
+            (root / "client/bind_source.so").touch()
+            args = argparse.Namespace(
+                server_host="server",
+                server_port=1234,
+                admin_port=1235,
+                client_cpu_affinity=0,
+            )
+            with (
+                patch.object(runtime, "fetch_plan", return_value=plan),
+                patch.object(runtime, "source_addresses", return_value=["2001:db8::1"]),
+                patch.object(runtime, "wait_for_source_addresses"),
+                patch.object(runtime.os, "killpg"),
+                patch.object(runtime.subprocess, "run") as command,
+                patch.object(runtime.subprocess, "Popen", return_value=child),
+                patch.object(runtime.time, "sleep"),
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    runtime.launch_clients(args, root, root / "run.py")
+            self.assertIn(
+                call(
+                    ["ip", "-6", "addr", "del", "2001:db8::1/128", "dev", "eth0"],
+                    check=True,
+                ),
+                command.call_args_list,
+            )
+            self.assertTrue(child.wait.call_args_list)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), old_handler)
 
 
 class ClientHealthTest(unittest.TestCase):
@@ -397,3 +780,331 @@ class ReliabilityTest(unittest.TestCase):
         health[0]["conserved"] = False
         with self.assertRaises(RuntimeError):
             runtime.validate_client_health(result, require_reliability=False)
+
+
+class ServerGroupTest(unittest.TestCase):
+    def make_plan(self, fixed_qps=0):
+        args = init_parser().parse_args(
+            [
+                "server",
+                "--autosize=1",
+                "--server-warmup=1",
+                "--memory-mb=0",
+                "--hash-power=0",
+                "--num-client-hosts=2",
+                f"--fixed-qps={fixed_qps}",
+            ]
+        )
+        masks = [list(range(124)), list(range(124, 248))]
+        with (
+            patch.object(
+                runtime.sizing,
+                "detect_hardware",
+                return_value=HardwareTopology(248, 248, 1_600_000, 2),
+            ),
+            patch.object(
+                runtime.affinity, "client_cpu_assignments", return_value=masks
+            ),
+        ):
+            return args, runtime.server_group_plan(args, 2)
+
+    def test_instances_partition_total_memory_and_client_resources(self):
+        args, plan = self.make_plan()
+        instances = plan["instances"]
+        self.assertEqual(
+            args.memory_mb, sum(row["args"]["memory_mb"] for row in instances)
+        )
+        self.assertEqual(248, sum(len(row["cpus"]) for row in instances))
+        client_plan = plan["client_plan"]
+        self.assertEqual(client_plan["processes"], len(client_plan["process_params"]))
+        self.assertEqual(
+            {11212, 11214},
+            {row["server_port"] for row in client_plan["process_params"]},
+        )
+        self.assertEqual(
+            client_plan["processes"] * client_plan["hosts"],
+            sum(row["args"]["num_clients"] for row in instances),
+        )
+        for row in instances:
+            parsed = init_parser().parse_args(
+                runtime.server_command(pathlib.Path("run.py"), row["args"])[3:]
+            )
+            self.assertEqual(row["port"], parsed.port)
+            self.assertEqual(1, parsed.control_plane_external)
+            self.assertEqual(
+                plan["coordinator_port"], parsed.measurement_coordinator_port
+            )
+
+    def test_fixed_qps_is_preserved_across_instances(self):
+        _, plan = self.make_plan(4_000_000)
+        self.assertEqual(
+            4_000_000, sum(row["args"]["fixed_qps"] for row in plan["instances"])
+        )
+        self.assertEqual(4_000_000, plan["client_plan"]["aggregate_offered_qps"])
+
+    def test_instances_use_one_common_measurement_barrier(self):
+        _, plan = self.make_plan()
+        state = runtime.ServerGroupState(plan)
+        with patch.object(runtime.time, "time_ns", return_value=1_000_000_000):
+            pending = state.measurement_status(11212, 10, 950)
+            second = state.measurement_status(11214, 60, 950)
+            first = state.measurement_status(11212, 10, 950)
+        self.assertTrue(pending.startswith("BARRIER_PROGRESS "))
+        self.assertEqual("MEASUREMENT_START 61000000000", first)
+        self.assertEqual(first, second)
+
+    def test_peer_calibration_steps_advance_barrier_progress(self):
+        _, plan = self.make_plan()
+        state = runtime.ServerGroupState(plan)
+        initial = state.measurement_status(11212, 10, 950)
+        state.report_progress(11214, 6, "settling", 100, 1_000_000, -1)
+        updated = state.measurement_status(11212, 10, 950)
+        self.assertGreater(int(updated.split()[1]), int(initial.split()[1]))
+        snapshot = json.loads(updated.split(" ", 3)[3])
+        self.assertEqual(6, snapshot["instances"]["11214"]["step"])
+        self.assertEqual([11212], snapshot["ready_ports"])
+
+    def test_polling_and_fresh_progress_do_not_extend_total_wait(self):
+        _, plan = self.make_plan()
+        state = runtime.ServerGroupState(plan)
+        with patch.object(runtime.time, "monotonic", return_value=0):
+            state.measurement_status(11212, 10, 950)
+        with patch.object(runtime.time, "monotonic", return_value=949):
+            state.report_progress(11214, 9, "sampling", 100, 1_000_000, -1)
+            self.assertTrue(
+                state.measurement_status(11212, 10, 950).startswith("BARRIER_PROGRESS")
+            )
+        with patch.object(runtime.time, "monotonic", return_value=950):
+            with self.assertRaisesRegex(RuntimeError, "total wait exceeded"):
+                state.measurement_status(11212, 10, 950)
+
+    def test_peer_failure_aborts_barrier_wait(self):
+        _, plan = self.make_plan()
+        state = runtime.ServerGroupState(plan)
+        state.measurement_status(11212, 10, 950)
+        state.report_progress(
+            11214, 7, "failed", 100, 0, -1, "Missing client calibration health reports"
+        )
+        with self.assertRaisesRegex(RuntimeError, "Missing client calibration health"):
+            state.measurement_status(11212, 10, 950)
+
+    def test_barrier_rejects_larger_budgets_and_changed_guards(self):
+        _, plan = self.make_plan()
+        state = runtime.ServerGroupState(plan)
+        with self.assertRaisesRegex(ValueError, "barrier timeout"):
+            state.measurement_status(11212, 10, 951)
+        state.measurement_status(11212, 10, 950)
+        with self.assertRaisesRegex(ValueError, "guard changed"):
+            state.measurement_status(11212, 60, 950)
+
+    def test_calibration_events_are_persisted_and_duplicates_do_not_advance(self):
+        _, plan = self.make_plan()
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "events.jsonl"
+            state = runtime.ServerGroupState(plan, path)
+            state.report_progress(11212, 1, "settling", 100, 10_000, -1)
+            version = state.progress_version
+            state.report_progress(11212, 1, "settling", 101, 10_000, -1)
+            self.assertEqual(version, state.progress_version)
+            state.report_progress(11212, 1, "sampling", 102, 10_000, -1)
+            records = [json.loads(line) for line in path.read_text().splitlines()]
+        self.assertEqual(["100", "102"], [r["wall_time_ns"] for r in records])
+        self.assertTrue(
+            all(
+                r["port"] == 11212 and int(r["coordinator_wall_time_ns"]) > 0
+                for r in records
+            )
+        )
+
+    def test_invalid_and_backwards_calibration_events_are_rejected(self):
+        _, plan = self.make_plan()
+        state = runtime.ServerGroupState(plan)
+        state.report_progress(11212, 2, "sampling", 100, 10_000, -1)
+        with self.assertRaisesRegex(ValueError, "backwards"):
+            state.report_progress(11212, 2, "settling", 101, 10_000, -1)
+        with self.assertRaisesRegex(ValueError, "Invalid"):
+            state.report_progress(11216, 2, "sampling", 102, 10_000, -1)
+        with self.assertRaisesRegex(ValueError, "Invalid"):
+            state.report_progress(11214, 0, "sampling", 102, 10_000, -1)
+        state.report_progress(11212, 2, "calibrated", 103, 10_000, -1)
+        with self.assertRaisesRegex(ValueError, "backwards"):
+            state.report_progress(11212, 3, "sampling", 104, 10_000, -1)
+
+    def test_progress_and_ready_protocol_return_without_blocking_for_peer(self):
+        _, plan = self.make_plan()
+        state = runtime.ServerGroupState(plan)
+        with runtime.ServerGroupService(0, state) as service:
+
+            def request(message):
+                connection, peer = socket.socketpair()
+                thread = threading.Thread(
+                    target=runtime.ServerGroupHandler,
+                    args=(peer, ("local", 0), service),
+                )
+                with connection, peer:
+                    connection.settimeout(2)
+                    thread.start()
+                    try:
+                        connection.sendall((message + "\n").encode())
+                        with connection.makefile("r") as reader:
+                            response = reader.readline().strip()
+                    finally:
+                        thread.join(timeout=2)
+                self.assertFalse(thread.is_alive())
+                return response
+
+            self.assertEqual("OK", request("PROGRESS 11214 6 sampling 100 10000 -1"))
+            self.assertTrue(
+                request("READY 11212 10 950").startswith("BARRIER_PROGRESS ")
+            )
+            released = request("READY 11214 10 950")
+            self.assertTrue(released.startswith("MEASUREMENT_START "))
+            self.assertEqual(released, request("READY 11212 10 950"))
+
+    def test_failed_client_health_is_retained_for_diagnostics(self):
+        _, plan = self.make_plan()
+        state = runtime.ServerGroupState(plan)
+        health = {
+            "hostname": "client",
+            "codes": [1] * plan["client_plan"]["processes"],
+            "attempted": 100,
+            "accounting_valid": True,
+            "processes": [{"conserved": True}] * plan["client_plan"]["processes"],
+        }
+        state.report_health(health)
+        self.assertIn("validation_error", state.health["client"])
+
+    def test_health_snapshot_is_unchanged_by_late_reports(self):
+        _, plan = self.make_plan()
+        state = runtime.ServerGroupState(plan)
+        count = plan["client_plan"]["processes"]
+        health = {
+            "hostname": "first",
+            "codes": [1] * count,
+            "attempted": 100,
+            "accounting_valid": True,
+            "processes": [{"conserved": True}] * count,
+        }
+        state.report_health(health)
+        snapshot = state.wait_for_health(timeout=0)
+        state.report_health(health | {"hostname": "second"})
+        health["processes"][0]["conserved"] = False
+        self.assertEqual(list(snapshot), ["first"])
+        self.assertTrue(snapshot["first"]["processes"][0]["conserved"])
+        self.assertEqual(len(state.health), 2)
+
+    def test_memory_only_nodes_do_not_create_instances(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            for index, cpus in enumerate(("0-127", "128-247", "")):
+                path = root / f"node{index}"
+                path.mkdir()
+                (path / "cpulist").write_text(cpus)
+            with (
+                patch.object(runtime.affinity, "NODE_ROOT", root),
+                patch.object(
+                    runtime.os, "sched_getaffinity", return_value=set(range(248))
+                ),
+                patch.object(
+                    runtime.sizing,
+                    "detect_hardware",
+                    return_value=HardwareTopology(248, 248, 1_600_000, 3),
+                ),
+            ):
+                self.assertEqual(2, runtime.server_instance_count())
+                self.assertEqual(4, runtime.server_instance_count(4))
+
+    def test_physical_core_limit_scales_single_numa_node(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(runtime.affinity, "NODE_ROOT", pathlib.Path(directory)),
+            patch.object(
+                runtime.sizing,
+                "detect_hardware",
+                return_value=HardwareTopology(258, 129, 100_000),
+            ),
+        ):
+            self.assertEqual(2, runtime.server_instance_count())
+
+    def test_aggregate_retains_shutdown_warning_and_rejects_partial_window(self):
+        _, plan = self.make_plan()
+        health = {
+            f"host-{index}": {
+                "processes": [
+                    {"scheduled": 1000, "dropped": 0, "errors": 1, "conserved": True}
+                ],
+                "codes": [0],
+                "accounting_valid": True,
+                "attempted": 1000,
+            }
+            for index in range(2)
+        }
+        text = (
+            MeasurementShutdownTest.OUTPUT
+            + """GET requests: 1000
+GET hits: 840
+GET misses: 160
+SET requests: 100
+DELETE requests: 0
+Total ops: 1100
+"""
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            for instance in plan["instances"]:
+                path = root / "instances" / str(instance["index"])
+                path.mkdir(parents=True)
+                result = runtime.server_measurement_result(text, -6, 240, 16)
+                (path / "server-result.json").write_text(json.dumps(result))
+                (path / "server_output.log").write_text(text)
+            result = runtime.aggregate_server_results(plan, root, health)
+            self.assertTrue(result["accepted"])
+            self.assertTrue(result["shutdown"]["warning"])
+            self.assertEqual(2000, result["qps"])
+            self.assertEqual(84, result["hit_ratio_percent"])
+            path = root / "instances/1/server-result.json"
+            outcome = json.loads(path.read_text())
+            outcome["measurement_window"]["wall_start_ns"] = "1000100000"
+            outcome["measurement_window"]["wall_end_ns"] = "241000100000"
+            path.write_text(json.dumps(outcome))
+            self.assertTrue(
+                runtime.aggregate_server_results(plan, root, health)["accepted"]
+            )
+            outcome["measurement_window"]["wall_start_ns"] = "1100000000"
+            path.write_text(json.dumps(outcome))
+            self.assertFalse(
+                runtime.aggregate_server_results(plan, root, health)["accepted"]
+            )
+            outcome["measurement_complete"] = False
+            path.write_text(json.dumps(outcome))
+            result = runtime.aggregate_server_results(plan, root, health)
+            self.assertFalse(result["accepted"])
+            self.assertFalse(result["measurement_complete"])
+
+    def test_fixed_qps_uses_final_instance_aligned_process_count(self):
+        args = init_parser().parse_args(
+            [
+                "server",
+                "--autosize=1",
+                "--server-warmup=1",
+                "--memory-mb=0",
+                "--hash-power=0",
+                "--num-client-hosts=2",
+                "--fixed-qps=24024",
+            ]
+        )
+        with (
+            patch.object(
+                runtime.sizing,
+                "detect_hardware",
+                return_value=HardwareTopology(258, 129, 100_000),
+            ),
+            patch.object(
+                runtime.affinity,
+                "client_cpu_assignments",
+                return_value=[list(range(i * 86, (i + 1) * 86)) for i in range(3)],
+            ),
+        ):
+            plan = runtime.server_group_plan(args, 3)
+        self.assertEqual(24024, plan["client_plan"]["aggregate_offered_qps"])
+        self.assertEqual(12, plan["client_plan"]["processes"])
