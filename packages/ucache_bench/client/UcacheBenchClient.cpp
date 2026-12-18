@@ -233,7 +233,29 @@ bool AdminConnection::isBroadcastNotification(const std::string& message) {
   // Command responses start with "OK" or "ERROR" or "STATUS"
   return message == "ALL_REGISTERED" || message == "ALL_WARMUP_DONE" ||
       message == "PREPARING_RAMP" || message.starts_with("RAMP_START ") ||
-      message.starts_with("MEASUREMENT_START ") || message == "ALL_DONE";
+      message.starts_with("MEASUREMENT_START ") ||
+      message.starts_with("OFFERED_QPS ") ||
+      message.starts_with("CALIBRATION_SAMPLE ") || message == "ALL_DONE";
+}
+
+bool AdminConnection::sendCalibrationHealth(
+    int32_t clientId,
+    uint64_t epoch,
+    uint64_t scheduled,
+    uint64_t dropped,
+    uint64_t errors,
+    uint64_t delivered,
+    uint64_t sampleTimeNs) {
+  return sendCommand(
+             fmt::format(
+                 "CALIBRATION_HEALTH {} {} {} {} {} {} {}",
+                 clientId,
+                 epoch,
+                 scheduled,
+                 dropped,
+                 errors,
+                 delivered,
+                 sampleTimeNs)) == "OK";
 }
 
 std::string AdminConnection::readLine() {
@@ -304,10 +326,11 @@ int32_t AdminConnection::sendRegister(uint32_t protocolVersion) {
 
 bool AdminConnection::sendRampReady(
     int32_t clientId,
-    uint32_t durationSeconds) {
+    uint32_t durationSeconds,
+    uint64_t minimumQps) {
   std::string response = sendCommand(
       "RAMP_READY " + std::to_string(clientId) + " " +
-      std::to_string(durationSeconds));
+      std::to_string(durationSeconds) + " " + std::to_string(minimumQps));
   return response == "OK";
 }
 
@@ -2057,6 +2080,18 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
   // Open-loop accounting is per proxy. Each entry is touched only from that
   // proxy's EventBase, then merged after all workers join.
   std::vector<OpenLoopWorkerStats> openLoopStats(clients.size());
+  struct alignas(64) CalibrationCounters {
+    std::atomic<uint64_t> scheduled{0};
+    std::atomic<uint64_t> dropped{0};
+    std::atomic<uint64_t> errors{0};
+    std::atomic<uint64_t> delivered{0};
+  };
+  std::vector<std::unique_ptr<CalibrationCounters>> calibrationCounters;
+  calibrationCounters.reserve(clients.size());
+  for (size_t i = 0; i < clients.size(); ++i) {
+    calibrationCounters.push_back(std::make_unique<CalibrationCounters>());
+  }
+  std::atomic<uint64_t> currentQps{FLAGS_open_loop_qps};
   std::vector<std::shared_ptr<detail::PhysicalOutstandingTracker>>
       benchmarkPhysicalOutstanding;
   benchmarkPhysicalOutstanding.reserve(clients.size());
@@ -2071,7 +2106,8 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
 
   if (coordinatedRamp) {
     if (!hasAdminConnection() ||
-        !adminConnection_->sendRampReady(clientId_, FLAGS_duration_seconds)) {
+        !adminConnection_->sendRampReady(
+            clientId_, FLAGS_duration_seconds, clients.size())) {
       throw std::runtime_error("Failed to enter coordinated process ramp");
     }
     const std::string notification = adminConnection_->waitForNotification(0);
@@ -2167,10 +2203,66 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
       if (error.empty() && !adminConnection_->sendRampStarted(clientId_)) {
         error = "Failed to report RAMP_STARTED";
       }
-      const std::string notification = error.empty()
+      std::string notification = error.empty()
           ? adminConnection_->waitForNotification(
                 rampCoordinationTimeoutSeconds(FLAGS_process_ramp_seconds))
           : std::string{};
+      uint32_t calibrationNotificationTimeout = 600;
+      while (error.empty() &&
+             (notification.starts_with("OFFERED_QPS ") ||
+              notification.starts_with("CALIBRATION_SAMPLE "))) {
+        std::istringstream controlMessage(notification);
+        std::string control;
+        uint64_t value = 0;
+        if (!(controlMessage >> control >> value) || value == 0) {
+          error = "Invalid calibration notification";
+          break;
+        }
+        if (control == "OFFERED_QPS") {
+          uint64_t timeout = 0;
+          if (controlMessage >> timeout) {
+            if (timeout == 0 ||
+                timeout > std::numeric_limits<uint32_t>::max()) {
+              error = "Invalid calibration notification timeout";
+              break;
+            }
+            calibrationNotificationTimeout = static_cast<uint32_t>(timeout);
+          }
+          if (value < clients.size()) {
+            error = "Calibration QPS leaves a proxy without traffic";
+            break;
+          }
+          currentQps.store(value, std::memory_order_release);
+        } else {
+          uint64_t scheduled = 0;
+          uint64_t dropped = 0;
+          uint64_t errors = 0;
+          uint64_t delivered = 0;
+          for (const auto& counters : calibrationCounters) {
+            scheduled += counters->scheduled.load(std::memory_order_relaxed);
+            dropped += counters->dropped.load(std::memory_order_relaxed);
+            errors += counters->errors.load(std::memory_order_relaxed);
+            delivered += counters->delivered.load(std::memory_order_relaxed);
+          }
+          const auto sampleTimeNs =
+              std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  std::chrono::steady_clock::now().time_since_epoch())
+                  .count();
+          if (!adminConnection_->sendCalibrationHealth(
+                  clientId_,
+                  value,
+                  scheduled,
+                  dropped,
+                  errors,
+                  delivered,
+                  sampleTimeNs)) {
+            error = "Failed to report calibration health";
+            break;
+          }
+        }
+        notification = adminConnection_->waitForNotification(
+            calibrationNotificationTimeout);
+      }
       std::istringstream measurementMessage(notification);
       std::string command;
       int64_t measurementWallStartNs = 0;
@@ -2243,7 +2335,7 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
     printf(
         "[open_loop] target_qps=%lu per client process, proxies=%zu, "
         "max_outstanding=%u per proxy, max_lateness_us=%lu\n",
-        FLAGS_open_loop_qps,
+        currentQps.load(),
         clients.size(),
         FLAGS_open_loop_max_outstanding,
         FLAGS_open_loop_max_lateness_us);
@@ -2510,6 +2602,10 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
             p.setValue(std::move(reply));
           });
       if (!dispatched) {
+        if (!measuredRequest) {
+          calibrationCounters[workerId]->errors.fetch_add(
+              1, std::memory_order_relaxed);
+        }
         requestOwner->physicalLease.release();
         if (sampleLat) {
           gLatLostSamples.fetch_add(1, std::memory_order_relaxed);
@@ -2548,6 +2644,8 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
           gLatLostSamples.fetch_add(1, std::memory_order_relaxed);
         }
         if (!measuredRequest) {
+          calibrationCounters[workerId]->errors.fetch_add(
+              1, std::memory_order_relaxed);
           co_return RequestOutcome::Unmeasured;
         }
         const bool cancelledAtEnd = (openLoopEnabled || coordinatedRamp) &&
@@ -2561,6 +2659,16 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
                                  : RequestOutcome::Timeout;
       }
 
+      if (!measuredRequest) {
+        if (*result.result() == carbon::Result::FOUND ||
+            *result.result() == carbon::Result::NOTFOUND) {
+          calibrationCounters[workerId]->delivered.fetch_add(
+              1, std::memory_order_relaxed);
+        } else {
+          calibrationCounters[workerId]->errors.fetch_add(
+              1, std::memory_order_relaxed);
+        }
+      }
       auto opEndTime = std::chrono::steady_clock::now();
       if ((openLoopEnabled || coordinatedRamp) &&
           opEndTime >= measurementEndTime()) {
@@ -2820,6 +2928,10 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
             p.setValue(std::move(reply));
           });
       if (!dispatched) {
+        if (!measuredRequest) {
+          calibrationCounters[workerId]->errors.fetch_add(
+              1, std::memory_order_relaxed);
+        }
         requestOwner->physicalLease.release();
         if (!measuredRequest) {
           co_return RequestOutcome::Unmeasured;
@@ -2844,6 +2956,8 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
         }
       } catch (const std::exception&) {
         if (!measuredRequest) {
+          calibrationCounters[workerId]->errors.fetch_add(
+              1, std::memory_order_relaxed);
           co_return RequestOutcome::Unmeasured;
         }
         const bool cancelledAtEnd = (openLoopEnabled || coordinatedRamp) &&
@@ -2857,6 +2971,15 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
                                  : RequestOutcome::Timeout;
       }
 
+      if (!measuredRequest) {
+        if (*result.result() == carbon::Result::STORED) {
+          calibrationCounters[workerId]->delivered.fetch_add(
+              1, std::memory_order_relaxed);
+        } else {
+          calibrationCounters[workerId]->errors.fetch_add(
+              1, std::memory_order_relaxed);
+        }
+      }
       auto opEndTime = std::chrono::steady_clock::now();
       if (!measuredRequest) {
         co_return RequestOutcome::Unmeasured;
@@ -2904,8 +3027,17 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
           folly::hash::twang_mix64(processSeed) % proxyCount;
       const uint64_t rotatedWorker =
           (workerId + proxyCount - remainderOffset) % proxyCount;
-      const uint64_t workerRate = FLAGS_open_loop_qps / proxyCount +
-          (rotatedWorker < FLAGS_open_loop_qps % proxyCount ? 1 : 0);
+      const auto rateForWorker = [&]() {
+        const auto qps = currentQps.load(std::memory_order_acquire);
+        return qps / proxyCount + (rotatedWorker < qps % proxyCount ? 1 : 0);
+      };
+      uint64_t workerRate = rateForWorker();
+      auto pacingStart = startTime;
+      if (workerRate == 0) {
+        workerRate = co_await waitForWorkerRate(
+            rateForWorker, measurementEndTime, openLoopTimekeeper.get());
+        pacingStart = std::chrono::steady_clock::now();
+      }
 
       if (workerRate > 0) {
         const uint64_t periodNs =
@@ -2919,12 +3051,12 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
           const uint64_t wholeSeconds = seq / workerRate;
           const uint64_t remainder = seq % workerRate;
           const uint64_t fractionalNs = remainder * 1000000000ULL / workerRate;
-          return startTime + phase + std::chrono::seconds(wholeSeconds) +
+          return pacingStart + phase + std::chrono::seconds(wholeSeconds) +
               std::chrono::nanoseconds(fractionalNs);
         };
         auto sequenceAtOrAfter =
             [&](std::chrono::steady_clock::time_point time) -> uint64_t {
-          const auto origin = startTime + phase;
+          const auto origin = pacingStart + phase;
           if (time <= origin) {
             return uint64_t{0};
           }
@@ -2968,6 +3100,20 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
             co_await folly::coro::co_reschedule_on_current_executor;
           }
 
+          auto newRate = rateForWorker();
+          const bool wasIdle = newRate == 0;
+          if (wasIdle) {
+            newRate = co_await waitForWorkerRate(
+                rateForWorker, measurementEndTime, openLoopTimekeeper.get());
+            if (newRate == 0) {
+              break;
+            }
+          }
+          if (newRate != workerRate || wasIdle) {
+            workerRate = newRate;
+            pacingStart = std::chrono::steady_clock::now();
+            sequence = 0;
+          }
           const auto deadline = deadlineFor(sequence);
           if (deadline >= measurementEndTime()) {
             break;
@@ -3006,6 +3152,12 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
                   std::chrono::duration_cast<std::chrono::nanoseconds>(
                       pacerNow - deadline));
             }
+            if (!measuredRequest) {
+              calibrationCounters[workerId]->scheduled.fetch_add(
+                  skipped, std::memory_order_relaxed);
+              calibrationCounters[workerId]->dropped.fetch_add(
+                  skipped, std::memory_order_relaxed);
+            }
             stats.scheduled += measuredSkipped;
             stats.droppedLate += measuredSkipped;
             sequence += skipped;
@@ -3013,6 +3165,10 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
           }
 
           ++sequence;
+          if (!measuredRequest) {
+            calibrationCounters[workerId]->scheduled.fetch_add(
+                1, std::memory_order_relaxed);
+          }
           const auto lag = std::chrono::duration_cast<std::chrono::nanoseconds>(
               pacerNow - deadline);
           if (measuredRequest) {
@@ -3023,6 +3179,10 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
           auto admissionLease =
               physicalOutstanding->tryAcquire(FLAGS_open_loop_max_outstanding);
           if (!admissionLease) {
+            if (!measuredRequest) {
+              calibrationCounters[workerId]->dropped.fetch_add(
+                  1, std::memory_order_relaxed);
+            }
             if (measuredRequest) {
               ++stats.droppedAtCap;
             }
@@ -3309,7 +3469,7 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
         "dropped_at_cap=%lu dropped_at_window_end=%lu "
         "logical_outstanding_at_window_end=%lu scheduled_conserved=%s "
         "dispatched_conserved=%s\n",
-        FLAGS_open_loop_qps,
+        currentQps.load(),
         totals.scheduled,
         totals.dispatched,
         totals.completedSuccess,
@@ -3324,8 +3484,8 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
         scheduledConserved ? "true" : "false",
         dispatchedConserved ? "true" : "false");
     printf(
-        "OPEN_LOOP_RATES wire_offered_qps=%.1f wire_dispatched_qps=%.1f "
-        "wire_completed_reply_qps=%.1f generator_limited=%s "
+        "OPEN_LOOP_RATES logical_offered_qps=%.1f logical_dispatched_qps=%.1f "
+        "logical_completed_reply_qps=%.1f generator_limited=%s "
         "generator_drop_pct=%.4f latency_population=completed_replies_only "
         "latency_omitted=%lu "
         "scheduler_lag_mean_us=%.1f scheduler_lag_p99_us=%lu "
@@ -3342,6 +3502,18 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
         schedulerLagP99Us,
         totals.schedulerLagNsMax / 1000.0,
         totals.outstandingHighWater);
+    printf(
+        "OPEN_LOOP_WIRE_RATES dispatched_qps=%.1f completed_qps=%.1f refill_qps=%.1f\n",
+        (totals.wireGetDispatched + totals.wireSetDispatched) / duration,
+        (totals.getResultCounts.at(static_cast<size_t>(carbon::Result::FOUND)) +
+         totals.getResultCounts.at(
+             static_cast<size_t>(carbon::Result::NOTFOUND)) +
+         totals.setResultCounts.at(
+             static_cast<size_t>(carbon::Result::STORED)) +
+         totals.refillResultCounts.at(
+             static_cast<size_t>(carbon::Result::STORED))) /
+            duration,
+        totals.wireRefillSetDispatched / duration);
     printf(
         "OPEN_LOOP_WIRE_DISPATCHES get=%lu direct_set=%lu refill_set=%lu "
         "set_total=%lu total=%lu\n",

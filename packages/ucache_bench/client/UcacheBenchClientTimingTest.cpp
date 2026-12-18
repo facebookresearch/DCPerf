@@ -51,6 +51,44 @@ TEST(
   EXPECT_EQ(processRampDelayNs(32, 32, 16), 15'500'000'000);
 }
 
+TEST(UcacheBenchPacingTest, IdleProxyPicksUpCalibrationIncrease) {
+  std::atomic<uint64_t> offeredQps{8};
+  uint64_t workerRate = 0;
+  folly::coro::blockingWait([&]() -> folly::coro::Task<void> {
+    folly::coro::AsyncScope scope;
+    folly::coro::Baton idle;
+    const auto endTime =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    auto worker = [&]() -> folly::coro::Task<void> {
+      workerRate = co_await waitForWorkerRate(
+          [&]() {
+            const auto qps = offeredQps.load(std::memory_order_acquire);
+            const auto rate = qps / 16 + (15 < qps % 16 ? 1 : 0);
+            if (rate == 0) {
+              idle.post();
+            }
+            return rate;
+          },
+          [&]() { return endTime; },
+          nullptr);
+    };
+    const auto executor = co_await folly::coro::co_current_executor;
+    scope.add(folly::coro::co_withExecutor(executor, worker()));
+    co_await idle;
+    offeredQps.store(50'000, std::memory_order_release);
+    co_await scope.joinAsync();
+  }());
+  EXPECT_EQ(workerRate, 3125);
+}
+
+TEST(UcacheBenchPacingTest, IdleProxyStopsAtMeasurementEnd) {
+  const auto endTime = std::chrono::steady_clock::now();
+  EXPECT_EQ(
+      folly::coro::blockingWait(waitForWorkerRate(
+          []() { return uint64_t{0}; }, [&]() { return endTime; }, nullptr)),
+      0);
+}
+
 TEST(UcacheBenchMeasurementWindowTest, CountsOnlyMeasuredSkippedSequences) {
   EXPECT_EQ(countSequenceIntersection(80, 120, 100, 200), 20);
   EXPECT_EQ(countSequenceIntersection(120, 180, 100, 200), 60);

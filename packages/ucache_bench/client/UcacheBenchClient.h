@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include <folly/coro/Sleep.h>
 #include <folly/fibers/Semaphore.h>
 #include <folly/io/async/EventBase.h>
 #include <mcrouter/CarbonRouterClient.h>
@@ -88,6 +89,21 @@ inline void recordPrioritizedLatencySample(
   std::pop_heap(samples.begin(), samples.end(), priorityLess);
   samples.back() = {priority, latencyMs};
   std::push_heap(samples.begin(), samples.end(), priorityLess);
+}
+
+template <typename RateReader, typename EndTimeReader>
+folly::coro::Task<uint64_t> waitForWorkerRate(
+    RateReader readRate,
+    EndTimeReader readEndTime,
+    folly::Timekeeper* timekeeper) {
+  while (std::chrono::steady_clock::now() < readEndTime()) {
+    const auto rate = readRate();
+    if (rate > 0) {
+      co_return rate;
+    }
+    co_await folly::coro::sleep(std::chrono::milliseconds(1), timekeeper);
+  }
+  co_return 0;
 }
 
 constexpr uint32_t rampCoordinationTimeoutSeconds(uint32_t rampSeconds) {
@@ -308,7 +324,10 @@ class AdminConnection {
   int32_t sendRegister(uint32_t protocolVersion = 1);
 
   // Coordinate protocol-v2 process ramp and measurement start.
-  bool sendRampReady(int32_t clientId, uint32_t durationSeconds);
+  bool sendRampReady(
+      int32_t clientId,
+      uint32_t durationSeconds,
+      uint64_t minimumQps = 1);
   bool sendRampStarted(int32_t clientId);
 
   // Send WARMUP_DONE command
@@ -320,6 +339,15 @@ class AdminConnection {
   // Wait for an async notification from the server
   // Returns the notification message, or empty string on error/timeout
   std::string waitForNotification(uint32_t timeoutSeconds = 0);
+
+  bool sendCalibrationHealth(
+      int32_t clientId,
+      uint64_t epoch,
+      uint64_t scheduled,
+      uint64_t dropped,
+      uint64_t errors,
+      uint64_t delivered,
+      uint64_t sampleTimeNs);
 
  private:
   // Send a command and receive response
