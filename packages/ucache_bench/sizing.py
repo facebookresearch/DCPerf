@@ -32,6 +32,8 @@ _MAX_TARGET_DESTINATIONS_PER_PROCESS: int = 13_250
 _MAX_TARGET_TOTAL_CONNECTIONS: int = 220_000
 _MAX_TOTAL_PROCESSES: int = 64
 _MAX_PROXIES: int = 80
+DEFAULT_TARGET_HIT_RATIO: float = 0.84
+DEFAULT_KEY_RANGE_FACTOR: float = 0.90
 
 
 class LoadVariant(str, Enum):
@@ -40,7 +42,7 @@ class LoadVariant(str, Enum):
 
     @property
     def target_cpu(self) -> float:
-        return 0.60 if self == LoadVariant.PRODUCTION else 0.80
+        return 0.495 if self == LoadVariant.PRODUCTION else 0.695
 
     @property
     def process_divisor(self) -> int:
@@ -405,18 +407,51 @@ def calculate_hash_power(cache_mib: int) -> int:
     return 31
 
 
-def calculate_resources(
-    topology: HardwareTopology, average_item_bytes: int = 1024
-) -> ServerResources:
-    if average_item_bytes < 1:
-        raise ValueError("average_item_bytes must be positive")
+def calculate_key_count(
+    cache_mib: int,
+    average_item_bytes: float | None = None,
+    target_hit_ratio: float = DEFAULT_TARGET_HIT_RATIO,
+    key_range_factor: float = DEFAULT_KEY_RANGE_FACTOR,
+) -> int:
+    if cache_mib < 1:
+        raise ValueError("cache_mib must be positive")
+    if average_item_bytes is None:
+        distribution = json.loads(
+            Path(__file__).with_name("traffic_dist.json").read_text()
+        )
+        average_item_bytes = float(distribution["set_value_size_avg"])
+    if not math.isfinite(average_item_bytes) or average_item_bytes < 1:
+        raise ValueError("average_item_bytes must be at least one byte and finite")
+    if not math.isfinite(target_hit_ratio) or not 0 < target_hit_ratio <= 1:
+        raise ValueError("target_hit_ratio must be finite and in (0, 1]")
+    if not math.isfinite(key_range_factor) or not 0 < key_range_factor <= 1:
+        raise ValueError("key_range_factor must be finite and in (0, 1]")
+    estimated_keys = (
+        cache_mib
+        * _MIB_BYTES
+        * key_range_factor
+        / average_item_bytes
+        / target_hit_ratio
+    )
+    if not math.isfinite(estimated_keys) or estimated_keys > 2**32 - 1:
+        raise ValueError("key_count exceeds the client's uint32 key range")
+    return max(1, math.floor(estimated_keys))
 
+
+def calculate_resources(
+    topology: HardwareTopology,
+    average_item_bytes: float | None = None,
+    target_hit_ratio: float = DEFAULT_TARGET_HIT_RATIO,
+    key_range_factor: float = DEFAULT_KEY_RANGE_FACTOR,
+) -> ServerResources:
     reserve_mib = calculate_reserve_mib(topology.memory_mib)
     cache_mib = calculate_cache_mib(topology.memory_mib)
     return ServerResources(
         reserve_mib=reserve_mib,
         cache_mib=cache_mib,
-        key_count=cache_mib * _MIB_BYTES // average_item_bytes,
+        key_count=calculate_key_count(
+            cache_mib, average_item_bytes, target_hit_ratio, key_range_factor
+        ),
         hash_power=calculate_hash_power(cache_mib),
         io_threads=topology.logical_cpus,
         acceptor_threads=4,
@@ -543,7 +578,9 @@ def recommend(
     topology: HardwareTopology,
     variant: LoadVariant,
     *,
-    average_item_bytes: int = 1024,
+    average_item_bytes: float | None = None,
+    target_hit_ratio: float = DEFAULT_TARGET_HIT_RATIO,
+    key_range_factor: float = DEFAULT_KEY_RANGE_FACTOR,
     aggregate_qps: int | None = None,
     baseline_latency_us: float | None = None,
 ) -> Recommendation:
@@ -554,7 +591,9 @@ def recommend(
     ):
         raise ValueError("baseline_latency_us must be positive and finite")
 
-    resources = calculate_resources(topology, average_item_bytes)
+    resources = calculate_resources(
+        topology, average_item_bytes, target_hit_ratio, key_range_factor
+    )
     shape = calculate_client_shape(topology, variant)
 
     latency_seeded = aggregate_qps is None and baseline_latency_us is not None
@@ -571,10 +610,13 @@ def recommend(
         "memory_mb": resources.cache_mib,
         "hash_power": resources.hash_power,
         "key_count": resources.key_count,
+        "target_hit_ratio": target_hit_ratio,
+        "key_range_factor": key_range_factor,
         "rpc_io_threads": resources.io_threads,
         "rpc_num_acceptor_threads": resources.acceptor_threads,
         "rpc_num_cpu_worker_threads": 1,
         "server_numa_interleave": int(topology.numa_memory_nodes > 1),
+        "nic_channel_ratio": 1.0,
         "hashtable_lock_power": resources.lock_power,
         "cachelib_num_shards": resources.cache_shards,
         "min_alloc_size": 64,
@@ -588,8 +630,8 @@ def recommend(
         "lru_rebalancing_hits_min_age_sec": 60,
         "lru_rebalancing_hits_max_age_sec": 7200,
         "duration_seconds": 240,
-        "warmup_seconds": 720,
-        "timeout_seconds": 2400,
+        "warmup_seconds": 3600,
+        "timeout_seconds": 7200,
         "use_distribution": 1,
         "distribution_config": "./packages/ucache_bench/traffic_dist.json",
         "num_client_hosts": shape.client_hosts,
@@ -631,7 +673,7 @@ def _parser() -> argparse.ArgumentParser:
         "--variant",
         choices=[variant.value for variant in LoadVariant],
         default=LoadVariant.PRODUCTION.value,
-        help="production targets 60%% CPU; extreme targets 80%% CPU",
+        help="production targets 49.5-50.5%% process CPU; extreme targets 80-81%%",
     )
     parser.add_argument("--logical-cpus", type=int)
     parser.add_argument("--physical-cores", type=int)
@@ -643,8 +685,24 @@ def _parser() -> argparse.ArgumentParser:
         type=int,
         help="NUMA nodes with memory (auto-detected unless topology is overridden)",
     )
-    parser.add_argument("--average-item-bytes", default=1024, type=int)
+    parser.add_argument(
+        "--average-item-bytes",
+        type=float,
+        help="average payload bytes per key (default: traffic_dist average SET value size)",
+    )
     parser.add_argument("--aggregate-qps", type=int)
+    parser.add_argument(
+        "--target-hit-ratio",
+        type=float,
+        default=DEFAULT_TARGET_HIT_RATIO,
+        help="GET hits / (hits + misses) used to estimate key range (default: 0.84)",
+    )
+    parser.add_argument(
+        "--key-range-factor",
+        type=float,
+        default=DEFAULT_KEY_RANGE_FACTOR,
+        help="Multiplier on the payload-only key range; 1 disables the correction",
+    )
     parser.add_argument("--baseline-latency-us", type=float)
     parser.add_argument(
         "--params-only",
@@ -700,6 +758,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             topology,
             LoadVariant(args.variant),
             average_item_bytes=args.average_item_bytes,
+            target_hit_ratio=args.target_hit_ratio,
+            key_range_factor=args.key_range_factor,
             aggregate_qps=args.aggregate_qps,
             baseline_latency_us=args.baseline_latency_us,
         )
