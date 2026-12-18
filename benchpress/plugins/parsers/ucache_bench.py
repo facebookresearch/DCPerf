@@ -12,6 +12,54 @@ from typing import Any, Dict
 from benchpress.lib.parser import Parser
 
 
+_RESULT_KEYS = (
+    "exit_code",
+    "qps",
+    "duration_seconds",
+    "source",
+    "get_operations",
+    "get_hits",
+    "get_misses",
+    "get_errors",
+    "set_operations",
+    "set_successes",
+    "set_errors",
+    "delete_operations",
+    "total_operations",
+    "hit_ratio_percent",
+    "process_cpu_percent",
+    "accepted",
+    "measurement_complete",
+    "cpu_acceptance_passed",
+    "client_accounting_passed",
+    "supervisor_failure",
+    "parse_errors",
+)
+
+_RELIABILITY_KEYS = (
+    "scheduled",
+    "dropped",
+    "attempted",
+    "protocol_errors",
+    "protocol_error_rate",
+    "max_protocol_error_rate",
+    "accounting_valid",
+    "reliability_passed",
+)
+
+_RESULT_SECTIONS = (
+    ("reliability", _RELIABILITY_KEYS),
+    ("client_health", _RELIABILITY_KEYS),
+    ("calibration", ("target_reached", "client_saturation_seen")),
+    (
+        "cpu_acceptance",
+        ("criterion", "cpu_percent", "required", "in_range", "passed"),
+    ),
+    ("shutdown", ("exit_code", "status", "warning", "duration_seconds")),
+    ("latency", ("p50", "p95", "p99", "p99_9")),
+)
+
+
 class UcacheBenchParser(Parser):
     """Parser for UcacheBench output.
 
@@ -80,7 +128,7 @@ class UcacheBenchParser(Parser):
         cluster = self._json_marker(output, "UCACHEBENCH_CLUSTER_RESULT", metrics)
         if cluster is not None:
             cluster["exit_code"] = returncode
-            return cluster
+            return self._result_metrics(cluster)
 
         # Detect if this is server-side aggregated output
         is_server_output = "UCACHEBENCH SERVER RESULTS" in output
@@ -92,18 +140,24 @@ class UcacheBenchParser(Parser):
                 metrics.update(server_metrics)
         else:
             # Parse client-side output (original format)
-            # Parse warmup phase metrics
-            warmup_metrics = self._parse_warmup_phase(output)
-            if warmup_metrics:
-                metrics["warmup"] = warmup_metrics
-
             # Parse benchmark phase metrics
             benchmark_metrics = self._parse_benchmark_phase(output)
             if benchmark_metrics:
                 metrics.update(benchmark_metrics)
 
         self._parse_control_markers(output, metrics)
-        return metrics
+        return self._result_metrics(metrics)
+
+    @staticmethod
+    def _result_metrics(metrics: dict[str, Any]) -> dict[str, Any]:
+        result = {key: metrics[key] for key in _RESULT_KEYS if key in metrics}
+        for name, fields in _RESULT_SECTIONS:
+            values = metrics.get(name)
+            if isinstance(values, dict):
+                summary = {key: values[key] for key in fields if key in values}
+                if summary:
+                    result[name] = summary
+        return result
 
     @staticmethod
     def _json_marker(
@@ -232,55 +286,6 @@ class UcacheBenchParser(Parser):
         metrics["source"] = "server_aggregated"
 
         return metrics
-
-    def _parse_warmup_phase(self, output: str) -> Dict[str, Any]:
-        """Parse warmup phase metrics."""
-        warmup_metrics: Dict[str, Any] = {}
-
-        # Check if warmup was successful
-        if "Status: ✓ SUCCESS" in output:
-            warmup_metrics["success"] = True
-        elif "Status: ✗ FAILED" in output:
-            warmup_metrics["success"] = False
-        elif "Status: Disabled" in output:
-            warmup_metrics["success"] = None  # Disabled
-
-        # Parse warmup duration
-        duration_match = re.search(
-            r"WARMUP PHASE:.*?Duration: ([\d.]+) seconds", output, re.DOTALL
-        )
-        if duration_match:
-            warmup_metrics["duration_seconds"] = float(duration_match.group(1))
-
-        # Parse warmup operations and QPS
-        ops_match = re.search(
-            r"WARMUP PHASE:.*?Operations: (\d+) \(([\d.]+) QPS\)", output, re.DOTALL
-        )
-        if ops_match:
-            warmup_metrics["total_operations"] = int(ops_match.group(1))
-            warmup_metrics["qps"] = float(ops_match.group(2))
-
-        # Parse SET operations in warmup
-        set_success_match = re.search(
-            r"WARMUP PHASE:.*?SET Successes: (\d+)", output, re.DOTALL
-        )
-        if set_success_match:
-            warmup_metrics["set_successes"] = int(set_success_match.group(1))
-
-        set_errors_match = re.search(
-            r"WARMUP PHASE:.*?SET Errors: (\d+)", output, re.DOTALL
-        )
-        if set_errors_match:
-            warmup_metrics["set_errors"] = int(set_errors_match.group(1))
-
-        # Parse success rate
-        success_rate_match = re.search(
-            r"WARMUP PHASE:.*?Success Rate: ([\d.]+)%", output, re.DOTALL
-        )
-        if success_rate_match:
-            warmup_metrics["success_rate_percent"] = float(success_rate_match.group(1))
-
-        return warmup_metrics
 
     def _parse_benchmark_phase(self, output: str) -> Dict[str, Any]:  # noqa: C901
         """Parse benchmark phase metrics."""
