@@ -9,20 +9,31 @@ import argparse
 import base64
 import csv
 import datetime
+import ipaddress
 import json
 import logging
 import math
 import os
 import pathlib
 import re
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import uuid
 from fractions import Fraction
 from typing import Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
+    import cea.chips.benchpress.packages.ucache_bench.affinity as affinity
     import cea.chips.benchpress.packages.ucache_bench.sizing as sizing
 elif __package__:
-    from . import sizing  # @manual
+    from . import affinity, sizing  # @manual
 else:
+    import affinity  # @manual=//cea/chips/benchpress/packages/ucache_bench:affinity
     import sizing  # @manual=//cea/chips/benchpress/packages/ucache_bench:sizing
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -399,3 +410,352 @@ def resolve_server(args: argparse.Namespace) -> dict[str, Any]:
         "server": {key: value for key, value in vars(args).items() if key != "func"},
         "client_plan": plan,
     }
+
+
+def write_instructions(args: argparse.Namespace, directory: pathlib.Path) -> None:
+    hostname = socket.getfqdn()
+    instructions = [
+        f"UCacheBench server: {hostname}:{args.port}",
+        f"Run this command on EACH of {args.num_client_hosts} separate client hosts:",
+    ]
+    inputs = json.dumps(
+        {
+            "server_host": hostname,
+            "server_port": args.port,
+            "admin_port": args.admin_port,
+            "autosize_client": 1,
+        }
+    )
+    instructions.append(
+        "./benchpress_cli.py run ucache_bench_memory -r client -i "
+        + shlex.quote(inputs)
+    )
+    instructions.append(
+        "Clients fetch the server configuration and launch their processes. "
+        "With server warmup enabled, they wait for population and receive key ranges "
+        "and object sizes from the control plane. The server calibrates load when "
+        "enabled, then coordinates measurement."
+    )
+    directory.mkdir(parents=True, exist_ok=True)
+    temporary = directory / "client_instructions.tmp"
+    temporary.write_text("\n".join(instructions) + "\n")
+    temporary.replace(directory / "client_instructions.txt")
+
+
+def publish_when_ready(
+    args: argparse.Namespace, directory: pathlib.Path, stop: threading.Event
+) -> None:
+    while not stop.is_set():
+        try:
+            with socket.create_connection(("localhost", args.admin_port), timeout=1):
+                pass
+        except OSError:
+            stop.wait(1)
+            continue
+        write_instructions(args, directory)
+        return
+
+
+def fetch_plan(host: str, port: int) -> dict[str, Any]:
+    for retry in range(6):
+        try:
+            with socket.create_connection((host, port), timeout=30) as connection:
+                connection.sendall(b"CONFIG\n")
+                with connection.makefile("r") as reader:
+                    for line in reader:
+                        if line.startswith("CONFIG "):
+                            return json.loads(base64.urlsafe_b64decode(line.split()[1]))
+                        if line.startswith("ERROR"):
+                            raise RuntimeError(line.strip())
+            raise RuntimeError("Server did not provide a runtime client configuration")
+        except OSError:
+            if retry == 5:
+                raise
+            logger.warning("Runtime plan transport failed; retry %s/5", retry + 1)
+            time.sleep(min(2**retry, 10))
+    raise AssertionError("Unreachable runtime plan retry state")
+
+
+def wait_for_control_plane(port: int, process: subprocess.Popen[bytes]) -> None:
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError("Control plane exited before listening")
+        try:
+            with socket.create_connection(("localhost", port), timeout=1):
+                return
+        except OSError:
+            time.sleep(0.1)
+    raise RuntimeError("Control plane did not start listening")
+
+
+def source_addresses(interface: str, count: int) -> list[str]:
+    links = json.loads(
+        subprocess.check_output(
+            ["ip", "-j", "-6", "addr", "show", "dev", interface, "scope", "global"],
+            text=True,
+        )
+    )
+    addresses = [
+        entry["local"]
+        for link in links
+        for entry in link.get("addr_info", [])
+        if entry.get("local")
+        and not entry.get("deprecated", False)
+        and "tentative" not in entry.get("flags", [])
+    ]
+    if not addresses:
+        raise RuntimeError(f"No global IPv6 source address on {interface}")
+    prefix = int(ipaddress.IPv6Address(addresses[0])) & ~0xFFFF
+    offset = 0x1000 + uuid.uuid4().int % (0xE000 - count)
+    generated = [str(ipaddress.IPv6Address(prefix + offset + i)) for i in range(count)]
+    if set(generated) & set(addresses):
+        raise RuntimeError(
+            "Generated source addresses overlap configured addresses; retry"
+        )
+    return generated
+
+
+def client_command(script: pathlib.Path, params: dict[str, Any]) -> list[str]:
+    return [sys.executable, "-u", str(script), "client", "--real"] + [
+        f"--{name.replace('_', '-')}={value}" for name, value in params.items()
+    ]
+
+
+def placed_client_command(
+    script: pathlib.Path, params: dict[str, Any], cpus: list[int]
+) -> list[str]:
+    command = client_command(script, params)
+    if not cpus:
+        return command
+    mask = ",".join(map(str, cpus))
+    print(f"Client process CPU assignment: {mask}", flush=True)
+    return ["taskset", "--cpu-list", mask, *command]
+
+
+def wait_for_source_addresses(
+    addresses: list[str],
+    server_host: str,
+    server_port: int,
+    timeout_seconds: float = 120,
+) -> None:
+    # ast-grep-ignore: python/python-dns-deps
+    destination = socket.getaddrinfo(
+        server_host, server_port, socket.AF_INET6, socket.SOCK_STREAM
+    )[0][4]
+    pending = addresses.copy()
+    deadline = time.monotonic() + timeout_seconds
+    while pending:
+        for address in pending.copy():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"Source addresses cannot reach {server_host}:{server_port}: {pending}"
+                )
+            try:
+                with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as connection:
+                    connection.settimeout(min(1.0, remaining))
+                    connection.bind((address, 0))
+                    connection.connect(destination)
+            except OSError:
+                continue
+            pending.remove(address)
+        if pending:
+            time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+
+
+def client_health(output: str) -> dict[str, Any]:
+    match = re.search(r"OPEN_LOOP_ACCOUNTING ([^\n]+)", output)
+    if match is None:
+        raise ValueError("Client output lacks open-loop accounting")
+    values = dict(part.split("=", 1) for part in match.group(1).split())
+    scheduled = int(values["scheduled"])
+    dropped = sum(
+        int(values[name])
+        for name in ("dropped_late", "dropped_at_cap", "dropped_at_window_end")
+    )
+    errors = sum(
+        int(values[name])
+        for name in ("completed_error", "timeouts", "local_rejections")
+    )
+    result: dict[str, Any] = {
+        "scheduled": scheduled,
+        "dropped": dropped,
+        "errors": errors,
+        "pacing_drop_rate": dropped / scheduled if scheduled > 0 else None,
+        "saturated": scheduled == 0 or dropped / max(1, scheduled) > 0.001,
+        "conserved": values["scheduled_conserved"] == "true"
+        and values["dispatched_conserved"] == "true",
+    }
+    return result
+
+
+def interrupt_launch(signum, frame) -> None:
+    raise KeyboardInterrupt(f"Client launcher interrupted by signal {signum}")
+
+
+def launch_clients(
+    args: argparse.Namespace, binary_dir: pathlib.Path, script: pathlib.Path
+) -> None:
+    plan = fetch_plan(args.server_host, args.admin_port)
+    max_protocol_error_rate = parse_protocol_error_rate(
+        str(plan.get("max_protocol_error_rate", DEFAULT_MAX_PROTOCOL_ERROR_RATE))
+    )
+    if not isinstance(plan.get("processes"), int) or not 1 <= plan["processes"] <= 64:
+        raise ValueError("Invalid client process count in server plan")
+    if not isinstance(plan.get("timeout_seconds"), int) or plan["timeout_seconds"] <= 0:
+        raise ValueError("Invalid timeout in server plan")
+    if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,15}", plan.get("interface", "")):
+        raise ValueError("Invalid network interface in server plan")
+    params = plan["params"] | {
+        "server_host": args.server_host,
+        "server_port": args.server_port,
+        "admin_port": args.admin_port,
+        "nic_channel_ratio": 0,
+    }
+    # Bind one routable source address per process.
+    interface = plan["interface"]
+    addresses = source_addresses(interface, plan["processes"])
+    binder = binary_dir / "client" / "bind_source.so"
+    if not binder.is_file():
+        raise FileNotFoundError(f"Missing source binding library: {binder}")
+    output_dir = binary_dir / ("client_run_" + uuid.uuid4().hex)
+    output_dir.mkdir()
+    (output_dir / "plan.json").write_text(json.dumps(plan, indent=2))
+    cpu_assignments = (
+        affinity.client_cpu_assignments(plan["processes"])
+        if args.client_cpu_affinity
+        else [[] for _ in range(plan["processes"])]
+    )
+    (output_dir / "cpu-affinity.json").write_text(
+        json.dumps(
+            {
+                "allowed_cpus": sorted(os.sched_getaffinity(0)),
+                "processes": cpu_assignments,
+            },
+            indent=2,
+        )
+    )
+    children = []
+    added = []
+    handles = []
+    deadline = time.monotonic() + plan["timeout_seconds"]
+    old_handler = signal.signal(signal.SIGTERM, interrupt_launch)
+    try:
+        for address in addresses:
+            subprocess.run(
+                [
+                    "ip",
+                    "-6",
+                    "addr",
+                    "add",
+                    address + "/128",
+                    "dev",
+                    interface,
+                    "nodad",
+                ],
+                check=True,
+            )
+            added.append(address)
+        wait_for_source_addresses(addresses, args.server_host, args.server_port)
+        for index, address in enumerate(addresses):
+            env = os.environ.copy()
+            env.pop("BIND_ADDRESSES", None)
+            env["BIND_ADDRESS"] = address
+            env["LD_PRELOAD"] = str(binder) + (
+                ":" + env["LD_PRELOAD"] if env.get("LD_PRELOAD") else ""
+            )
+            env["UCACHE_BENCH_LOG_PATH"] = str(
+                output_dir / f"client-{index}-output.log"
+            )
+            handle = (output_dir / f"client-{index}.log").open("w")
+            handles.append(handle)
+            process_params = (
+                params
+                | plan.get("process_params", [{}] * len(addresses))[index]
+                | {
+                    "server_host": args.server_host,
+                    "nic_channel_ratio": 0,
+                }
+            )
+            cpus = cpu_assignments[index]
+            command = placed_client_command(script, process_params, cpus)
+            children.append(
+                subprocess.Popen(
+                    command,
+                    env=env,
+                    stdout=handle,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            )
+            time.sleep(0.2)
+        codes = [
+            child.wait(timeout=max(1, deadline - time.monotonic()))
+            for child in children
+        ]
+        health = [
+            client_health((output_dir / f"client-{index}.log").read_text())
+            for index in range(len(children))
+        ]
+        result = {
+            "hostname": socket.getfqdn(),
+            "codes": codes,
+            "processes": health,
+            "client_host_saturated": any(row["saturated"] for row in health),
+            **reliability_summary(health, max_protocol_error_rate),
+        }
+        (output_dir / "client-health.json").write_text(json.dumps(result, indent=2))
+        if "process_params" in plan:
+            report_group_health(args.server_host, args.admin_port, result)
+        print("CLIENT_HOST_HEALTH " + json.dumps(result), flush=True)
+        validate_client_health(
+            result,
+            require_reliability=not plan.get("aggregate_reliability_validation", False),
+            artifact_dir=output_dir,
+        )
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            cleanup_clients(children, added, interface, handles)
+        finally:
+            signal.signal(signal.SIGTERM, old_handler)
+
+
+def cleanup_clients(children, addresses, interface, handles) -> None:
+    for child in children:
+        try:
+            os.killpg(child.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    for child in children:
+        try:
+            child.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            os.killpg(child.pid, signal.SIGKILL)
+            child.wait()
+    for address in addresses:
+        subprocess.run(
+            ["ip", "-6", "addr", "del", address + "/128", "dev", interface], check=True
+        )
+    for handle in handles:
+        handle.close()
+
+
+def report_group_health(host: str, port: int, result: dict[str, Any]) -> None:
+    for retry in range(6):
+        try:
+            with socket.create_connection((host, port), timeout=5) as connection:
+                connection.sendall(("HEALTH " + json.dumps(result) + "\n").encode())
+                with connection.makefile("r") as reader:
+                    response = reader.readline()
+            if response.strip() != "OK":
+                raise RuntimeError(
+                    "Supervisor rejected client accounting: " + response.strip()
+                )
+            return
+        except OSError:
+            if retry == 5:
+                raise
+            logger.warning("Client accounting transport failed; retry %s/5", retry + 1)
+            time.sleep(min(2**retry, 10))
