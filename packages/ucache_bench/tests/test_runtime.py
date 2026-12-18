@@ -6,10 +6,12 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import pathlib
 import socket
+import socketserver
 import sys
 import tempfile
 import unittest
@@ -21,6 +23,58 @@ from cea.chips.benchpress.packages.ucache_bench.runtime import (
     source_addresses,
     wait_for_source_addresses,
 )
+
+
+class ServerGroupBindTest(unittest.TestCase):
+    def test_coordinator_enables_socket_address_reuse(self):
+        with runtime.ServerGroupService(0, runtime.ServerGroupState({})) as service:
+            self.assertEqual(
+                1, service.socket.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR)
+            )
+
+    def test_busy_port_recovers_with_exponential_backoff(self):
+        with (
+            patch.object(
+                socketserver.TCPServer,
+                "server_bind",
+                side_effect=[OSError(errno.EADDRINUSE, "busy")] * 2 + [None],
+            ) as bind,
+            patch.object(socketserver.TCPServer, "server_activate"),
+            patch.object(runtime.time, "sleep") as sleep,
+        ):
+            with runtime.ServerGroupService(0, runtime.ServerGroupState({})):
+                self.assertEqual(3, bind.call_count)
+            self.assertEqual([call(1), call(2)], sleep.call_args_list)
+
+    def test_busy_port_fails_after_five_retries(self):
+        error = OSError(errno.EADDRINUSE, "busy")
+        with (
+            patch.object(
+                socketserver.TCPServer, "server_bind", side_effect=error
+            ) as bind,
+            patch.object(runtime.time, "sleep") as sleep,
+        ):
+            with self.assertRaises(OSError) as raised:
+                runtime.ServerGroupService(0, runtime.ServerGroupState({}))
+            self.assertIs(error, raised.exception)
+            self.assertEqual(6, bind.call_count)
+            self.assertEqual(
+                [call(1), call(2), call(4), call(8), call(16)], sleep.call_args_list
+            )
+
+    def test_non_busy_bind_error_fails_without_retry(self):
+        error = OSError(errno.EACCES, "denied")
+        with (
+            patch.object(
+                socketserver.TCPServer, "server_bind", side_effect=error
+            ) as bind,
+            patch.object(runtime.time, "sleep") as sleep,
+        ):
+            with self.assertRaises(OSError) as raised:
+                runtime.ServerGroupService(0, runtime.ServerGroupState({}))
+            self.assertIs(error, raised.exception)
+            self.assertEqual(1, bind.call_count)
+            sleep.assert_not_called()
 
 
 class MeasurementShutdownTest(unittest.TestCase):
@@ -328,3 +382,18 @@ class ReliabilityTest(unittest.TestCase):
         result["codes"] = [1]
         with self.assertRaises(RuntimeError):
             runtime.validate_client_health(result)
+
+    def test_coordinator_can_apply_budget_across_instances(self) -> None:
+        health = [{"scheduled": 1000, "dropped": 0, "errors": 36, "conserved": True}]
+        result = {
+            "codes": [0],
+            "processes": health,
+            **runtime.reliability_summary(health),
+        }
+        with self.assertRaises(RuntimeError):
+            runtime.validate_client_health(result)
+        runtime.validate_client_health(result, require_reliability=False)
+        self.assertFalse(result["reliability_passed"])
+        health[0]["conserved"] = False
+        with self.assertRaises(RuntimeError):
+            runtime.validate_client_health(result, require_reliability=False)

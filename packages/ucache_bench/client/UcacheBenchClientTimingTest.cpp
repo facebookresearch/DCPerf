@@ -39,6 +39,63 @@ folly::coro::Task<void> awaitDetachedFuture(
 } // namespace
 
 TEST(
+    MeasurementBarrierWaitTest,
+    FreshProgressAllowsAdditionalCalibrationSteps) {
+  const MeasurementBarrierWait::Clock::time_point start{};
+  MeasurementBarrierWait wait;
+  wait.start(95, 950, start);
+  wait.progress(1, start + std::chrono::seconds(90));
+  wait.progress(2, start + std::chrono::seconds(180));
+  EXPECT_EQ(85, wait.timeoutSeconds(start + std::chrono::seconds(190)));
+}
+
+TEST(
+    MeasurementBarrierWaitTest,
+    DuplicateHeartbeatsDoNotHideStalledCalibration) {
+  const MeasurementBarrierWait::Clock::time_point start{};
+  MeasurementBarrierWait wait;
+  wait.start(95, 950, start);
+  wait.progress(1, start + std::chrono::seconds(10));
+  wait.progress(1, start + std::chrono::seconds(100));
+  EXPECT_THROW(
+      wait.timeoutSeconds(start + std::chrono::seconds(105)),
+      std::runtime_error);
+}
+
+TEST(MeasurementBarrierWaitTest, ProgressCannotExtendTheTotalDeadline) {
+  const MeasurementBarrierWait::Clock::time_point start{};
+  MeasurementBarrierWait wait;
+  wait.start(95, 950, start);
+  for (uint64_t version = 1; version <= 10; ++version) {
+    wait.progress(version, start + std::chrono::seconds(90 * version));
+  }
+  EXPECT_EQ(1, wait.timeoutSeconds(start + std::chrono::seconds(949)));
+  EXPECT_THROW(
+      wait.progress(11, start + std::chrono::seconds(950)), std::runtime_error);
+}
+
+TEST(MeasurementBarrierWaitTest, RepeatedWaitMessagesDoNotRestartTheDeadline) {
+  const MeasurementBarrierWait::Clock::time_point start{};
+  MeasurementBarrierWait wait;
+  wait.start(95, 950, start);
+  wait.start(95, 950, start + std::chrono::seconds(90));
+  EXPECT_THROW(
+      wait.timeoutSeconds(start + std::chrono::seconds(95)),
+      std::runtime_error);
+}
+
+TEST(MeasurementBarrierWaitTest, InvalidOrLateProgressCannotStartAWait) {
+  const MeasurementBarrierWait::Clock::time_point start{};
+  MeasurementBarrierWait wait;
+  EXPECT_THROW(wait.start(0, 950, start), std::invalid_argument);
+  EXPECT_THROW(wait.start(95, 94, start), std::invalid_argument);
+  EXPECT_THROW(wait.progress(1, start), std::runtime_error);
+  wait.start(95, 950, start);
+  EXPECT_THROW(
+      wait.progress(1, start + std::chrono::seconds(96)), std::runtime_error);
+}
+
+TEST(
     UcacheBenchMeasurementWindowTest,
     DistributesProcessStartsDeterministically) {
   EXPECT_EQ(rampCoordinationTimeoutSeconds(0), 180);

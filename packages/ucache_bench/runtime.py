@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import argparse
 import base64
+import copy
 import csv
 import datetime
+import errno
 import ipaddress
 import json
 import logging
@@ -19,13 +21,14 @@ import re
 import shlex
 import signal
 import socket
+import socketserver
 import subprocess
 import sys
 import threading
 import time
 import uuid
 from fractions import Fraction
-from typing import Any, TYPE_CHECKING
+from typing import Any, cast, TYPE_CHECKING
 
 if TYPE_CHECKING:
     import cea.chips.benchpress.packages.ucache_bench.affinity as affinity
@@ -740,6 +743,580 @@ def cleanup_clients(children, addresses, interface, handles) -> None:
         )
     for handle in handles:
         handle.close()
+
+
+def server_instance_count(override: int = 0) -> int:
+    topology = sizing.detect_hardware()
+    allowed = set(os.sched_getaffinity(0))
+    nodes = sum(
+        bool(set(affinity.expand_cpu_list(path.read_text())) & allowed)
+        for path in affinity.NODE_ROOT.glob("node[0-9]*/cpulist")
+    )
+    count = override or max(math.ceil(topology.physical_cores / 128), nodes)
+    if not 1 <= count <= topology.physical_cores:
+        raise ValueError("Server instances must fit the available physical cores")
+    return count
+
+
+def server_group_plan(args: argparse.Namespace, count: int) -> dict[str, Any]:
+    if not args.server_warmup:
+        raise ValueError("Multiple server instances require --server-warmup=1")
+    if args.cpu_criterion != "process":
+        raise ValueError("Multiple server instances require process CPU calibration")
+    original = vars(args).copy()
+    topology = sizing.detect_hardware()
+    shape = resolve_client_shape(args, topology)
+    quantum = shape.client_hosts * count
+    args.client_processes = math.ceil(shape.total_processes / quantum) * quantum
+    resolved = resolve_server(args)
+    assignments = affinity.client_cpu_assignments(count)
+    if count > topology.physical_cores:
+        raise ValueError("Server instances cannot share physical cores")
+    hosts = args.num_client_hosts
+    quantum = hosts * count
+    processes = math.ceil(args.num_clients / quantum) * quantum
+    if processes > 64:
+        raise ValueError("At most 64 total client processes are supported")
+    per_instance = processes // count
+    params = resolved["client_plan"]["params"]
+    proxies = int(params["num_proxies"])
+    connections = (int(params["additional_fanout"]) + 1) * proxies * per_instance
+    total_qps = args.fixed_qps or resolved["client_plan"]["aggregate_offered_qps"]
+    if args.fixed_qps and (total_qps % processes or total_qps // processes < proxies):
+        raise ValueError("Fixed QPS must divide across all instance client processes")
+    coordinator_port = original["admin_port"]
+    if coordinator_port <= 0:
+        coordinator_port = args.port + 2 * count + 1
+    ports = [args.control_plane_port, coordinator_port]
+    ports.extend(args.port + offset for offset in range(2 * count))
+    if len(set(ports)) != len(ports) or any(not 1 <= port <= 65535 for port in ports):
+        raise ValueError(
+            "Instance, control-plane and coordinator ports must be unique and valid"
+        )
+    memory_parts = affinity.split_evenly(args.memory_mb, count)
+    if min(memory_parts) < 64:
+        raise ValueError("Each server instance requires at least 64 MiB of cache")
+    instances = []
+    process_params = []
+    for index, cpus in enumerate(assignments):
+        port = args.port + index * 2
+        child = {
+            key: value
+            for key, value in original.items()
+            if key not in ("func", "command")
+        }
+        child.update(
+            autosize=1,
+            server_instances=1,
+            port=port,
+            admin_port=port + 1,
+            memory_mb=memory_parts[index],
+            hash_power=original["hash_power"]
+            or sizing.calculate_hash_power(memory_parts[index]),
+            rpc_io_threads=original["rpc_io_threads"] or len(cpus),
+            num_clients=per_instance,
+            client_processes=per_instance,
+            client_proxies=proxies,
+            num_client_hosts=hosts,
+            total_connections=connections,
+            nic_channel_ratio=0,
+            aggregate_qps=0
+            if args.fixed_qps
+            else total_qps // processes * per_instance,
+            fixed_qps=total_qps // processes * per_instance if args.fixed_qps else 0,
+            server_numa_interleave=args.server_numa_interleave,
+            control_plane_external=1,
+            control_plane_servers=count,
+            measurement_coordinator_port=coordinator_port,
+        )
+        instance_params = params | {
+            "admin_port": port + 1,
+            "server_port": port,
+            "control_server_port": port,
+            "open_loop_qps": total_qps // processes,
+        }
+        process_params.extend([instance_params] * (per_instance // hosts))
+        instances.append({"index": index, "port": port, "cpus": cpus, "args": child})
+    return {
+        "hardware": resolved["hardware"],
+        "instances": instances,
+        "cache_memory_mb": args.memory_mb,
+        "coordinator_port": coordinator_port,
+        "client_plan": resolved["client_plan"]
+        | {
+            "processes": processes // hosts,
+            "aggregate_offered_qps": total_qps // processes * processes,
+            "process_params": process_params,
+            "aggregate_reliability_validation": True,
+        },
+    }
+
+
+class ServerGroupState:
+    def __init__(self, plan: dict[str, Any], event_path: pathlib.Path | None = None):
+        self.plan = plan
+        self.event_path = event_path
+        self.condition = threading.Condition()
+        self.ready: dict[int, int] = {}
+        self.barrier_deadlines: dict[int, float] = {}
+        self.progress: dict[int, dict[str, Any]] = {}
+        self.progress_version = 0
+        self.failure: str | None = None
+        self.start_ns: int | None = None
+        self.health: dict[str, dict[str, Any]] = {}
+        self.stopped = False
+
+    def record_event(self, event: str, **fields: Any) -> None:
+        record = {"event": event, "coordinator_wall_time_ns": str(time.time_ns())}
+        record.update(fields)
+        encoded = json.dumps(record)
+        logger.info("COORDINATOR_EVENT %s", encoded)
+        if self.event_path is not None:
+            with self.event_path.open("a") as handle:
+                handle.write(encoded + "\n")
+
+    def report_progress(
+        self,
+        port: int,
+        step: int,
+        phase: str,
+        wall_ns: int,
+        qps: int,
+        cpu: float,
+        reason: str = "",
+    ) -> None:
+        phases = ["settling", "sampling", "sample-complete", "calibrated", "failed"]
+        instance = next(
+            (row for row in self.plan["instances"] if row["port"] == port), None
+        )
+        if (
+            instance is None
+            or phase not in phases
+            or not 0 <= step <= instance["args"]["calibration_max_steps"]
+            or (step == 0 and phase not in {"calibrated", "failed"})
+            or wall_ns <= 0
+            or qps < 0
+            or not math.isfinite(cpu)
+            or cpu < -1
+        ):
+            raise ValueError("Invalid instance calibration progress")
+        with self.condition:
+            previous = self.progress.get(port)
+            if previous is not None:
+                order = (step, phases.index(phase))
+                prior = (previous["step"], phases.index(previous["phase"]))
+                if order == prior:
+                    return
+                if (
+                    order < prior
+                    or previous["phase"] == "failed"
+                    or (previous["phase"] == "calibrated" and phase != "failed")
+                ):
+                    raise ValueError("Instance calibration progress went backwards")
+            self.progress[port] = {
+                "port": port,
+                "step": step,
+                "phase": phase,
+                "wall_time_ns": str(wall_ns),
+                "logical_qps": qps,
+                "process_cpu": cpu if cpu >= 0 else None,
+            }
+            if reason:
+                self.progress[port]["reason"] = reason
+            self.progress_version += 1
+            self.record_event("calibration-progress", **self.progress[port])
+            if phase == "failed":
+                self.failure = (
+                    f"Server instance {port} failed calibration or barrier waiting"
+                )
+                if reason:
+                    self.failure += ": " + reason
+            self.condition.notify_all()
+
+    def measurement_status(self, port: int, guard: int, max_wait: int) -> str:
+        instance = next(
+            (row for row in self.plan["instances"] if row["port"] == port), None
+        )
+        if instance is None:
+            raise ValueError("Unknown server instance")
+        args = instance["args"]
+        wait_limit = min(
+            (args["calibration_interval_seconds"] + 35) * args["calibration_max_steps"],
+            self.plan["client_plan"]["timeout_seconds"],
+        )
+        if not 10 <= guard <= 3600 or not 0 < max_wait <= wait_limit:
+            raise ValueError("Invalid measurement guard or barrier timeout")
+        with self.condition:
+            if self.stopped or self.failure is not None:
+                raise RuntimeError(
+                    self.failure or "Instance measurement barrier aborted"
+                )
+            if port in self.ready and self.ready[port] != guard:
+                raise ValueError("Instance measurement guard changed")
+            if port not in self.ready:
+                self.barrier_deadlines[port] = time.monotonic() + max_wait
+                self.progress_version += 1
+                self.record_event("barrier-enter", port=port, max_wait_seconds=max_wait)
+            if any(
+                time.monotonic() >= deadline
+                for deadline in self.barrier_deadlines.values()
+            ):
+                self.failure = "Instance measurement barrier total wait exceeded"
+                self.record_event("barrier-timeout", progress=self.progress)
+                self.condition.notify_all()
+                raise RuntimeError(self.failure)
+            self.ready[port] = guard
+            if len(self.ready) == len(self.plan["instances"]) and self.start_ns is None:
+                self.start_ns = time.time_ns() + max(self.ready.values()) * 10**9
+                duration = self.plan["client_plan"]["params"]["duration_seconds"]
+                self.plan["measurement_schedule"] = {
+                    "wall_start_ns": str(self.start_ns),
+                    "wall_end_ns": str(self.start_ns + duration * 10**9),
+                    "duration_seconds": str(duration),
+                }
+                self.record_event("barrier-release", wall_start_ns=str(self.start_ns))
+                self.condition.notify_all()
+            if self.start_ns is not None:
+                return "MEASUREMENT_START " + str(self.start_ns)
+            snapshot = {"ready_ports": sorted(self.ready), "instances": self.progress}
+            return (
+                f"BARRIER_PROGRESS {self.progress_version} {time.time_ns()} "
+                + json.dumps(snapshot)
+            )
+
+    def report_health(self, result: dict[str, Any]) -> None:
+        try:
+            validate_client_health(result, require_reliability=False)
+        except RuntimeError as error:
+            result = result | {"validation_error": str(error)}
+        if len(result["processes"]) != self.plan["client_plan"]["processes"]:
+            raise ValueError("Incomplete client-host accounting")
+        hostname = result["hostname"]
+        if not isinstance(hostname, str) or not hostname:
+            raise ValueError("Client hostname is required")
+        with self.condition:
+            if (
+                hostname not in self.health
+                and len(self.health) >= self.plan["client_plan"]["hosts"]
+            ):
+                raise ValueError("Too many client hosts")
+            self.health[hostname] = result
+            self.condition.notify_all()
+
+    def wait_for_health(self, timeout: float = 120) -> dict[str, dict[str, Any]]:
+        with self.condition:
+            self.condition.wait_for(
+                lambda: self.stopped
+                or len(self.health) == self.plan["client_plan"]["hosts"],
+                timeout=timeout,
+            )
+            return copy.deepcopy(self.health)
+
+    def stop(self) -> None:
+        with self.condition:
+            self.stopped = True
+            self.condition.notify_all()
+
+
+class ServerGroupHandler(socketserver.StreamRequestHandler):
+    def handle(self) -> None:
+        state = cast(ServerGroupService, self.server).group_state
+        self.connection.settimeout(30)
+        request = self.rfile.readline(1024 * 1024).decode().strip()
+        try:
+            if request == "CONFIG":
+                encoded = base64.urlsafe_b64encode(
+                    json.dumps(state.plan["client_plan"]).encode()
+                ).decode()
+                response = "CONFIG " + encoded
+            elif request.startswith("READY "):
+                _, port, guard, max_wait = request.split()
+                response = state.measurement_status(
+                    int(port), int(guard), int(max_wait)
+                )
+            elif request.startswith("PROGRESS "):
+                fields = request.split(maxsplit=7)
+                _, port, step, phase, wall_ns, qps, cpu = fields[:7]
+                state.report_progress(
+                    int(port),
+                    int(step),
+                    phase,
+                    int(wall_ns),
+                    int(qps),
+                    float(cpu),
+                    fields[7] if len(fields) > 7 else "",
+                )
+                response = "OK"
+            elif request.startswith("HEALTH "):
+                state.report_health(json.loads(request[7:]))
+                response = "OK"
+            else:
+                response = "ERROR Unknown supervisor command"
+        except (ValueError, RuntimeError, KeyError) as error:
+            response = "ERROR " + str(error)
+        self.wfile.write((response + "\n").encode())
+
+
+class ServerGroupService(socketserver.ThreadingTCPServer):
+    address_family = socket.AF_INET6
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, port: int, state: ServerGroupState):
+        self.group_state = state
+        super().__init__(("::", port), ServerGroupHandler)
+
+    def server_bind(self) -> None:
+        for retry in range(6):
+            try:
+                super().server_bind()
+                return
+            except OSError as error:
+                if error.errno != errno.EADDRINUSE or retry == 5:
+                    raise
+                delay = 2**retry
+                logger.warning(
+                    "Coordinator port %s is busy; bind retry %s/5 in %s seconds",
+                    self.server_address[1],
+                    retry + 1,
+                    delay,
+                )
+                time.sleep(delay)
+
+
+def server_command(script: pathlib.Path, params: dict[str, Any]) -> list[str]:
+    command = [sys.executable, "-u", str(script), "server"]
+    for name, value in params.items():
+        if value is None:
+            continue
+        if name == "real":
+            if value:
+                command.append("--real")
+        else:
+            command.append(f"--{name.replace('_', '-')}={value}")
+    return command
+
+
+def instance_metrics(output: str) -> dict[str, Any]:
+    final = output.rsplit("UCACHEBENCH SERVER RESULTS", 1)[-1]
+    counts = {
+        "get_operations": r"GET requests:\s+(\d+)",
+        "get_hits": r"GET hits:\s+(\d+)",
+        "get_misses": r"GET misses:\s+(\d+)",
+        "set_operations": r"SET requests:\s+(\d+)",
+        "delete_operations": r"DELETE requests:\s+(\d+)",
+        "total_operations": r"Total ops:\s+(\d+)",
+    }
+    result: dict[str, Any] = {}
+    for name, pattern in counts.items():
+        match = re.search(pattern, final)
+        if not match:
+            raise ValueError(f"Server output lacks {name}")
+        result[name] = int(match[1])
+    qps = re.search(r"Performance:\s*\n\s*QPS:\s+([\d.]+)", output)
+    cpu = re.search(r"CPU_ACCEPTANCE_RESULT [^\n]*\bcpu=([\d.]+)", output)
+    if not qps or not cpu:
+        raise ValueError("Server output lacks final QPS or CPU measurement")
+    result.update(qps=float(qps[1]), process_cpu_percent=float(cpu[1]) * 100)
+    return result
+
+
+def aggregate_server_results(
+    plan: dict[str, Any], directory: pathlib.Path, health: dict[str, dict[str, Any]]
+) -> dict[str, Any]:
+    instances = []
+    for instance in plan["instances"]:
+        path = directory / "instances" / str(instance["index"])
+        outcome = json.loads((path / "server-result.json").read_text())
+        metrics = instance_metrics((path / "server_output.log").read_text())
+        instances.append(instance | {"measurement": outcome, "metrics": metrics})
+    complete = all(row["measurement"]["measurement_complete"] for row in instances)
+    windows = [row["measurement"]["measurement_window"] for row in instances]
+    common_window = plan.get("measurement_schedule", windows[0])
+    complete = complete and all(
+        window["duration_seconds"] == common_window["duration_seconds"]
+        and all(
+            abs(int(window[key]) - int(common_window[key])) <= 10_000_000
+            for key in ("wall_start_ns", "wall_end_ns")
+        )
+        for window in windows
+    )
+    client_accounting_passed = all(
+        not any(host["codes"])
+        and host["accounting_valid"]
+        and host["attempted"] > 0
+        and all(row["conserved"] for row in host["processes"])
+        for host in health.values()
+    )
+    clients = [row for host in health.values() for row in host["processes"]]
+    reliability = reliability_summary(
+        clients, plan["client_plan"]["max_protocol_error_rate"]
+    )
+    totals = {
+        name: sum(row["metrics"][name] for row in instances)
+        for name in (
+            "get_operations",
+            "get_hits",
+            "get_misses",
+            "set_operations",
+            "delete_operations",
+            "total_operations",
+            "qps",
+        )
+    }
+    hits = totals["get_hits"] + totals["get_misses"]
+    hit_ratio = 100 * totals["get_hits"] / hits if hits else 0
+    cpu_passed = all(row["measurement"]["cpu_acceptance_passed"] for row in instances)
+    cores = sum(len(row["cpus"]) for row in instances)
+    cpu = (
+        sum(
+            row["metrics"]["process_cpu_percent"] * len(row["cpus"])
+            for row in instances
+        )
+        / cores
+    )
+    accepted = (
+        complete
+        and client_accounting_passed
+        and cpu_passed
+        and 82 <= hit_ratio <= 86
+        and reliability["reliability_passed"]
+        and len(health) == plan["client_plan"]["hosts"]
+    )
+    return {
+        **totals,
+        "source": "server_instances",
+        "instances": instances,
+        "measurement_complete": complete,
+        "measurement_window": common_window if complete else {},
+        "measurement_window_tolerance_ms": 10,
+        "duration_seconds": int(windows[0]["duration_seconds"]) if complete else None,
+        "cpu_acceptance_passed": cpu_passed,
+        "client_accounting_passed": client_accounting_passed,
+        "process_cpu_percent": cpu,
+        "hit_ratio_percent": hit_ratio,
+        "client_health": health,
+        "reliability": reliability,
+        "accepted": accepted,
+        "shutdown": {
+            "warning": any(
+                row["measurement"]["shutdown"]["warning"] for row in instances
+            )
+        },
+    }
+
+
+def launch_servers(
+    args: argparse.Namespace, binary_dir: pathlib.Path, script: pathlib.Path, count: int
+) -> None:
+    plan = server_group_plan(args, count)
+    print("RUNTIME_CONFIGURATION " + json.dumps(plan), flush=True)
+    if not args.real:
+        for instance in plan["instances"]:
+            print(shlex.join(server_command(script, instance["args"])))
+        return
+    directory = binary_dir / ("server_run_" + uuid.uuid4().hex)
+    directory.mkdir()
+    (binary_dir / "latest_server_run.txt").write_text(str(directory))
+    (directory / "runtime_configuration.json").write_text(json.dumps(plan, indent=2))
+    state = ServerGroupState(plan, directory / "coordinator_events.jsonl")
+    children = []
+    handles = []
+    old_handler = signal.signal(signal.SIGTERM, interrupt_launch)
+    try:
+        with ServerGroupService(plan["coordinator_port"], state) as service:
+            thread = threading.Thread(target=service.serve_forever)
+            thread.start()
+            try:
+                handle = (directory / "control_plane.log").open("w")
+                handles.append(handle)
+                control = subprocess.Popen(
+                    [
+                        str(binary_dir / "server/ucachebench_server"),
+                        "--control_plane_only=true",
+                        f"--control_plane_port={args.control_plane_port}",
+                        f"--control_plane_servers={count}",
+                        f"--control_server_hostname={socket.getfqdn()}",
+                        f"--distribution_config={args.distribution_config}",
+                    ],
+                    stdout=handle,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+                children.append(control)
+                wait_for_control_plane(args.control_plane_port, control)
+                for instance in plan["instances"]:
+                    path = directory / "instances" / str(instance["index"])
+                    path.mkdir(parents=True)
+                    (path / "cpu-affinity.json").write_text(
+                        json.dumps(instance["cpus"])
+                    )
+                    env = os.environ | {
+                        "UCACHE_BENCH_SUPERVISED": "1",
+                        "UCACHE_BENCH_STATE_DIR": str(path),
+                        "UCACHE_BENCH_LOG_PATH": str(path / "server_output.log"),
+                    }
+                    handle = (path / "runner.log").open("w")
+                    handles.append(handle)
+                    command = [
+                        "taskset",
+                        "--cpu-list",
+                        ",".join(map(str, instance["cpus"])),
+                        *server_command(script, instance["args"]),
+                    ]
+                    children.append(
+                        subprocess.Popen(
+                            command,
+                            env=env,
+                            stdout=handle,
+                            stderr=subprocess.STDOUT,
+                            start_new_session=True,
+                        )
+                    )
+                args.admin_port = plan["coordinator_port"]
+                write_instructions(args, binary_dir)
+                print((binary_dir / "client_instructions.txt").read_text(), flush=True)
+                deadline = time.monotonic() + args.timeout_seconds
+                while any(child.poll() is None for child in children[1:]):
+                    if control.poll() is not None or any(
+                        child.poll() not in (None, 0) for child in children[1:]
+                    ):
+                        raise RuntimeError(f"Server group failed; see {directory}")
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Server group timed out; see {directory}")
+                    with state.condition:
+                        state.condition.wait(1)
+                if any(child.returncode for child in children[1:]):
+                    raise RuntimeError(f"Server instance failed; see {directory}")
+                health = state.wait_for_health()
+                result = aggregate_server_results(plan, directory, health)
+                write_measurement_artifacts(directory, result)
+                write_measurement_artifacts(binary_dir, result)
+                print("UCACHEBENCH_CLUSTER_RESULT " + json.dumps(result), flush=True)
+                if not result["accepted"]:
+                    raise RuntimeError(
+                        f"Server group measurement gates failed; see {directory}"
+                    )
+            finally:
+                state.stop()
+                service.shutdown()
+                thread.join()
+    except (OSError, ValueError, RuntimeError, KeyboardInterrupt) as error:
+        failure = {
+            "accepted": False,
+            "supervisor_failure": str(error),
+            "processes": [
+                {"pid": child.pid, "exit_code": child.poll()} for child in children
+            ],
+        }
+        (directory / "supervisor-result.json").write_text(json.dumps(failure, indent=2))
+        print("UCACHEBENCH_CLUSTER_RESULT " + json.dumps(failure), flush=True)
+        raise
+    finally:
+        try:
+            cleanup_clients(children, [], "", handles)
+        finally:
+            signal.signal(signal.SIGTERM, old_handler)
 
 
 def report_group_health(host: str, port: int, result: dict[str, Any]) -> None:
