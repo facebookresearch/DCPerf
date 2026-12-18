@@ -4,8 +4,6 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 
-# pyre-unsafe
-
 import subprocess
 
 from . import Monitor
@@ -15,6 +13,7 @@ class MPStat(Monitor):
     def __init__(self, interval, job_uuid, subdir=None):
         super(MPStat, self).__init__(interval, "mpstat", job_uuid, subdir=subdir)
         self.headers = []
+        self.cpu_column = None
 
     def run(self):
         args = ["mpstat", "-u", f"{self.interval}"]
@@ -48,14 +47,25 @@ class MPStat(Monitor):
         ```
         """
         cells = line.split()
-        if len(cells) >= 3 and cells[2] == "CPU":
-            if len(self.headers) == 0:
-                self.headers = cells[3:]
-        elif len(cells) >= 3 and cells[2] == "all":
-            values = cells[3:]
+        if not cells or cells[0] in ("Linux", "Average:"):
+            return
+        if "CPU" in cells:
+            column = cells.index("CPU")
+            headers = cells[column + 1 :]
+            if headers and all(header.startswith("%") for header in headers):
+                self.cpu_column = column
+                self.headers = headers
+            return
+        cpu_column = self.cpu_column
+        if cpu_column is None or len(cells) <= cpu_column:
+            return
+        if cells[cpu_column] == "all":
+            values = cells[cpu_column + 1 :]
             if len(values) != len(self.headers):
                 return
-            obj = {"timestamp": f"{cells[0]} {cells[1]}"}
-            for i in range(len(self.headers)):
-                obj[self.headers[i]] = float(values[i])
+            obj = {"timestamp": " ".join(cells[:cpu_column])}
+            try:
+                obj.update(zip(self.headers, map(float, values)))
+            except ValueError:
+                return
             self.res.append(obj)
