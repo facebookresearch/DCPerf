@@ -1,11 +1,13 @@
-# pyre-strict
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 #
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 
+import json
+import math
 import re
-from typing import Any, Dict, List
+from collections.abc import Sequence
+from typing import Any, Dict
 
 from benchpress.lib.parser import Parser
 
@@ -68,13 +70,17 @@ class UcacheBenchParser(Parser):
     """
 
     def parse(
-        self, stdout: List[str], stderr: List[str], returncode: int
+        self, stdout: Sequence[str], stderr: Sequence[str], returncode: int
     ) -> Dict[str, Any]:
         """Parse UcacheBench output and extract performance metrics."""
         # Join all output lines for easier parsing
-        output = "\n".join(stdout + stderr)
+        output = "\n".join((*stdout, *stderr))
 
-        metrics: Dict[str, Any] = {}
+        metrics: Dict[str, Any] = {"exit_code": returncode}
+        cluster = self._json_marker(output, "UCACHEBENCH_CLUSTER_RESULT", metrics)
+        if cluster is not None:
+            cluster["exit_code"] = returncode
+            return cluster
 
         # Detect if this is server-side aggregated output
         is_server_output = "UCACHEBENCH SERVER RESULTS" in output
@@ -96,10 +102,77 @@ class UcacheBenchParser(Parser):
             if benchmark_metrics:
                 metrics.update(benchmark_metrics)
 
-        # Add exit code
-        metrics["exit_code"] = returncode
-
+        self._parse_control_markers(output, metrics)
         return metrics
+
+    @staticmethod
+    def _json_marker(
+        output: str, marker: str, metrics: Dict[str, Any]
+    ) -> dict[str, Any] | None:
+        match = re.search(rf"^{marker} ([^\n]+)$", output, re.M)
+        if match is None:
+            return None
+        try:
+            result = json.loads(match[1])
+            if not isinstance(result, dict):
+                raise ValueError("Expected a JSON object")
+            return result
+        except ValueError as error:
+            metrics.setdefault("parse_errors", []).append(f"{marker}: {error}")
+            if marker != "CLIENT_HOST_HEALTH":
+                metrics.update(measurement_complete=False, accepted=False)
+            return None
+
+    def _parse_control_markers(self, output: str, metrics: Dict[str, Any]) -> None:
+        for marker, key, converter in (
+            ("CALIBRATION_RESULT", "calibration", self._calibration_result),
+            ("CPU_ACCEPTANCE_RESULT", "cpu_acceptance", self._cpu_acceptance_result),
+        ):
+            match = re.search(rf"^{marker} ([^\n]+)$", output, re.M)
+            if match is None:
+                continue
+            try:
+                values = dict(part.split("=", 1) for part in match[1].split())
+                metrics[key] = converter(values)
+            except (ValueError, KeyError) as error:
+                metrics.setdefault("parse_errors", []).append(f"{marker}: {error}")
+                metrics["accepted"] = False
+        health = self._json_marker(output, "CLIENT_HOST_HEALTH", metrics)
+        if health is not None:
+            metrics["client_health"] = health
+        outcome = self._json_marker(output, "SERVER_MEASUREMENT_RESULT", metrics)
+        if outcome is not None:
+            try:
+                for key in ("measurement_complete", "measurement_window", "shutdown"):
+                    metrics[key] = outcome[key]
+            except KeyError as error:
+                metrics.setdefault("parse_errors", []).append(
+                    f"SERVER_MEASUREMENT_RESULT: {error}"
+                )
+                metrics.update(measurement_complete=False, accepted=False)
+
+    @staticmethod
+    def _calibration_result(values: dict[str, str]) -> Dict[str, Any]:
+        return {
+            "criterion": values["criterion"],
+            "target_cpu": float(values["target_cpu"]),
+            "logical_offered_qps": int(values["logical_qps"]),
+            "target_reached": values["target_reached"] == "true",
+            "client_saturation_seen": values["client_saturation_seen"] == "true",
+        }
+
+    @staticmethod
+    def _cpu_acceptance_result(values: dict[str, str]) -> Dict[str, Any]:
+        cpu = float(values["cpu"])
+        return {
+            "criterion": values["criterion"],
+            "cpu_percent": cpu * 100 if math.isfinite(cpu) else None,
+            "min_cpu_percent": float(values["min_cpu"]) * 100,
+            "max_cpu_percent": float(values["max_cpu"]) * 100,
+            "required": values["required"] == "true",
+            "in_range": values["in_range"] == "true",
+            "passed": values["passed"] == "true",
+        }
 
     def _parse_server_results(self, output: str) -> Dict[str, Any]:
         """Parse server-side aggregated results (multi-client mode)."""
@@ -209,7 +282,7 @@ class UcacheBenchParser(Parser):
 
         return warmup_metrics
 
-    def _parse_benchmark_phase(self, output: str) -> Dict[str, Any]:
+    def _parse_benchmark_phase(self, output: str) -> Dict[str, Any]:  # noqa: C901
         """Parse benchmark phase metrics."""
         metrics: Dict[str, Any] = {}
 
