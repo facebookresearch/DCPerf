@@ -235,6 +235,8 @@ bool AdminConnection::isBroadcastNotification(const std::string& message) {
       message == "PREPARING_RAMP" || message.starts_with("RAMP_START ") ||
       message.starts_with("MEASUREMENT_START ") ||
       message.starts_with("OFFERED_QPS ") ||
+      message.starts_with("MEASUREMENT_WAIT ") ||
+      message.starts_with("MEASUREMENT_PROGRESS ") ||
       message.starts_with("CALIBRATION_SAMPLE ") || message == "ALL_DONE";
 }
 
@@ -2208,9 +2210,12 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
                 rampCoordinationTimeoutSeconds(FLAGS_process_ramp_seconds))
           : std::string{};
       uint32_t calibrationNotificationTimeout = 600;
+      MeasurementBarrierWait barrierWait;
       while (error.empty() &&
              (notification.starts_with("OFFERED_QPS ") ||
-              notification.starts_with("CALIBRATION_SAMPLE "))) {
+              notification.starts_with("CALIBRATION_SAMPLE ") ||
+              notification.starts_with("MEASUREMENT_WAIT ") ||
+              notification.starts_with("MEASUREMENT_PROGRESS "))) {
         std::istringstream controlMessage(notification);
         std::string control;
         uint64_t value = 0;
@@ -2218,7 +2223,37 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
           error = "Invalid calibration notification";
           break;
         }
-        if (control == "OFFERED_QPS") {
+        if (control == "MEASUREMENT_WAIT" ||
+            control == "MEASUREMENT_PROGRESS") {
+          try {
+            const auto now = std::chrono::steady_clock::now();
+            if (control == "MEASUREMENT_WAIT") {
+              uint64_t total = 0;
+              uint64_t wallNs = 0;
+              if (!(controlMessage >> total >> wallNs) || wallNs == 0 ||
+                  value > std::numeric_limits<uint32_t>::max() ||
+                  total > std::numeric_limits<uint32_t>::max()) {
+                throw std::runtime_error("Invalid measurement barrier wait");
+              }
+              barrierWait.start(
+                  static_cast<uint32_t>(value),
+                  static_cast<uint32_t>(total),
+                  now);
+            } else {
+              uint64_t wallNs = 0;
+              if (!(controlMessage >> wallNs) || wallNs == 0) {
+                throw std::runtime_error(
+                    "Invalid measurement barrier progress");
+              }
+              barrierWait.progress(value, now);
+            }
+            printf("[Client %d] %s\n", clientId_, notification.c_str());
+            fflush(stdout);
+          } catch (const std::exception& exception) {
+            error = exception.what();
+            break;
+          }
+        } else if (control == "OFFERED_QPS") {
           uint64_t timeout = 0;
           if (controlMessage >> timeout) {
             if (timeout == 0 ||
@@ -2260,8 +2295,21 @@ UcacheBenchClient::BenchmarkResults UcacheBenchClient::runBenchmark() {
             break;
           }
         }
-        notification = adminConnection_->waitForNotification(
-            calibrationNotificationTimeout);
+        try {
+          notification = adminConnection_->waitForNotification(
+              barrierWait.active()
+                  ? barrierWait.timeoutSeconds(std::chrono::steady_clock::now())
+                  : calibrationNotificationTimeout);
+          if (barrierWait.active()) {
+            (void)barrierWait.timeoutSeconds(std::chrono::steady_clock::now());
+            if (notification.empty()) {
+              throw std::runtime_error(
+                  "Measurement barrier notification read failed");
+            }
+          }
+        } catch (const std::exception& exception) {
+          error = exception.what();
+        }
       }
       std::istringstream measurementMessage(notification);
       std::string command;

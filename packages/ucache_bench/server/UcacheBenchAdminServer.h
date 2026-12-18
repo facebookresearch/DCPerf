@@ -20,6 +20,12 @@ namespace facebook::ucachebench {
 
 constexpr uint32_t kMeasurementStartGuardSeconds = 10;
 
+constexpr uint64_t calibrationBarrierTimeoutSeconds(
+    uint32_t intervalSeconds,
+    uint32_t maxSteps) {
+  return (static_cast<uint64_t>(intervalSeconds) + 35) * maxSteps;
+}
+
 struct CalibrationOptions {
   double targetCpu{0};
   uint32_t cpuCount{1};
@@ -255,6 +261,7 @@ class UcacheBenchAdminServer {
   uint32_t processRampSeconds_;
   uint32_t fullLoadStabilizationSeconds_;
   CalibrationOptions calibration_;
+  uint32_t calibrationStep_{0};
   std::thread calibrationThread_;
   std::atomic<uint64_t> calibrationMinQps_{1};
   std::mutex calibrationMutex_;
@@ -349,6 +356,11 @@ class UcacheBenchAdminServer {
   CalibrationObservation observeCalibration(
       uint64_t qps,
       uint32_t settleSeconds);
+  void reportCalibrationProgress(
+      const char* phase,
+      uint64_t qps,
+      double processCpu = -1,
+      const std::string& reason = {}) const;
   double calibrationCpu(const CalibrationObservation& observation) const;
   void logCalibrationObservation(
       const char* phase,

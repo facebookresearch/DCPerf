@@ -13,6 +13,11 @@
 
 namespace facebook::ucachebench {
 
+TEST(UcacheBenchAdminServerTest, BarrierBudgetTracksCalibrationSettings) {
+  EXPECT_EQ(950, calibrationBarrierTimeoutSeconds(60, 10));
+  EXPECT_EQ(390, calibrationBarrierTimeoutSeconds(30, 6));
+}
+
 class UcacheBenchAdminServerTestPeer {
  public:
   static std::string command(

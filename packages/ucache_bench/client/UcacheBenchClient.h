@@ -14,6 +14,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -147,6 +148,62 @@ constexpr std::optional<int64_t> alignWallTimeToSteadyClock(
 constexpr bool shouldUsePerRequestTimeout(bool openLoopEnabled) {
   return !openLoopEnabled;
 }
+
+class MeasurementBarrierWait {
+ public:
+  using Clock = std::chrono::steady_clock;
+
+  void
+  start(uint32_t idleSeconds, uint32_t totalSeconds, Clock::time_point now) {
+    if (idleSeconds == 0 || totalSeconds < idleSeconds) {
+      throw std::invalid_argument("Invalid measurement barrier timeout");
+    }
+    if (active_) {
+      return;
+    }
+    active_ = true;
+    idleSeconds_ = idleSeconds;
+    totalDeadline_ = now + std::chrono::seconds(totalSeconds);
+    progressDeadline_ = now + std::chrono::seconds(idleSeconds);
+  }
+
+  void progress(uint64_t version, Clock::time_point now) {
+    (void)timeoutSeconds(now);
+    if (version > progressVersion_) {
+      progressVersion_ = version;
+      progressDeadline_ = now + std::chrono::seconds(idleSeconds_);
+    }
+  }
+
+  uint32_t timeoutSeconds(Clock::time_point now) const {
+    if (!active_) {
+      throw std::runtime_error(
+          "Measurement barrier progress before wait began");
+    }
+    if (now >= totalDeadline_) {
+      throw std::runtime_error("Measurement barrier total wait exceeded");
+    }
+    if (now >= progressDeadline_) {
+      throw std::runtime_error(
+          "Measurement barrier calibration progress stalled");
+    }
+    return static_cast<uint32_t>(
+        std::chrono::ceil<std::chrono::seconds>(
+            std::min(totalDeadline_, progressDeadline_) - now)
+            .count());
+  }
+
+  bool active() const {
+    return active_;
+  }
+
+ private:
+  bool active_{false};
+  uint32_t idleSeconds_{0};
+  uint64_t progressVersion_{0};
+  Clock::time_point totalDeadline_;
+  Clock::time_point progressDeadline_;
+};
 
 namespace detail {
 
