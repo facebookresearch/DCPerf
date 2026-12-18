@@ -2432,8 +2432,10 @@
         - 'failures_until_tko=0'
         - 'verbose=0'
   hooks:
+    - hook: ucache_instruction
     - hook: copymove
       options:
         is_move: true
         after:
           - 'perf.data'
+          - 'benchmarks/ucache_bench/runtime_configuration.json'
