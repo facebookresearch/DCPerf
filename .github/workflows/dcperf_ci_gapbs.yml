@@ -89,6 +89,9 @@ jobs:
     - name: Create Conda Environment
       run: . $PRELUDE; create_conda_environment $BUILD_ENV ${{ matrix.python-version }}
 
+    - name: Test GAPBS NUMA placement
+      run: conda run --no-capture-output -n "$BUILD_ENV" python packages/gapbs/tests/test_numa_placement.py
+
     - name: Install Python Tools
       run: . $PRELUDE; install_python_tools $BUILD_ENV
 
