@@ -43,7 +43,7 @@ USE_CCX=0                   # 1 => bind instance i to auto-detected CCX[i] (sysf
 MEM_LOW="max"
 MEM_HIGH="max"
 MEM_MAX="max"
-MEM_NODES=""                # cpuset.mems / AllowedMemoryNodes; empty => default
+MEM_NODES=""                # cpuset.mems / AllowedMemoryNodes; empty => active CPUs' NUMA node
 SLICE="workload.slice"      # systemd slice the transient scopes live under
 ENABLE_CGROUP=1             # 1 => systemd-run scopes w/ mem limits; 0 => taskset
 RESULT_DIR=""               # per-instance logs; default: /tmp/gapbs_multi_<bench>
@@ -66,7 +66,8 @@ Usage: ${0##*/} [OPTION]...
   --mem-low <sz>    Per-instance MemoryLow  (e.g. 290G or 'max'; default: ${MEM_LOW})
   --mem-high <sz>   Per-instance MemoryHigh (e.g. 300G or 'max'; default: ${MEM_HIGH})
   --mem-max <sz>    Per-instance MemoryMax  (e.g. 310G or 'max'; default: ${MEM_MAX})
-  --mem-nodes <n>   cpuset.mems / AllowedMemoryNodes (e.g. "0,1"; default: unset)
+  --mem-nodes <n>   cpuset.mems / AllowedMemoryNodes (e.g. "0,1");
+                    default: active CPUs' NUMA node in cgroup mode
   --slice <name>    systemd slice for the scopes (default: ${SLICE})
   --no-cgroup       Disable systemd-run scopes; use plain taskset (no mem limits)
   --result-dir <d>  Directory for per-instance logs (default: /tmp/gapbs_multi_<bench>)
@@ -292,6 +293,37 @@ if [ "$USE_CGROUP" -eq 1 ]; then
     fi
 fi
 
+# Resolve all automatic memory nodes before touching prior logs or scopes.
+# Explicit --mem-nodes and taskset mode keep their existing behavior.
+auto_nodes=()
+if [ "$USE_CGROUP" -eq 1 ] && [ -z "$MEM_NODES" ]; then
+    for (( inst = 0; inst < NUM_INSTANCES; inst++ )); do
+        local_node=""
+        for cpu in $(expand_list "${ACTIVE[$inst]}"); do
+            cpu_nodes=()
+            for path in /sys/devices/system/cpu/cpu"${cpu}"/node[0-9]*; do
+                [ -d "$path" ] || continue
+                cpu_nodes+=( "${path##*node}" )
+            done
+            if [ "${#cpu_nodes[@]}" -ne 1 ] || ! [[ "${cpu_nodes[0]}" =~ ^[0-9]+$ ]]; then
+                echo "ERROR: CPU $cpu has no unique NUMA node" >&2
+                exit 1
+            fi
+            if [ -n "$local_node" ] && [ "$local_node" != "${cpu_nodes[0]}" ]; then
+                echo "ERROR: instance $inst active CPUs span NUMA nodes" >&2
+                exit 1
+            fi
+            local_node="${cpu_nodes[0]}"
+        done
+        if [ -z "$local_node" ]; then
+            echo "ERROR: instance $inst has no active CPUs" >&2
+            exit 1
+        fi
+        auto_nodes[inst]="$local_node"
+        echo "Instance $inst: active CPUs [${ACTIVE[$inst]}], NUMA memory node [$local_node]"
+    done
+fi
+
 [ -n "$RESULT_DIR" ] || RESULT_DIR="/tmp/gapbs_multi_${BENCH}"
 rm -rf "$RESULT_DIR"
 mkdir -p "$RESULT_DIR"
@@ -306,7 +338,7 @@ else
     echo "  layout:       stride (start=${CORE_START} stride=${CORE_STRIDE} width=${CORES_PER_INSTANCE} phys cores), threads/inst=${THREADS_PER_INSTANCE}"
 fi
 echo "  cgroup mode:  $( [ "$USE_CGROUP" -eq 1 ] && echo "systemd-run scope (slice=${SLICE})" || echo "taskset (no mem limits)" )"
-echo "  mem limits:   low=${MEM_LOW} high=${MEM_HIGH} max=${MEM_MAX} nodes=${MEM_NODES:-<default>}"
+echo "  mem limits:   low=${MEM_LOW} high=${MEM_HIGH} max=${MEM_MAX} nodes=${MEM_NODES:-<auto when cgroup>}"
 echo "  result dir:   ${RESULT_DIR}"
 echo "=============================="
 
@@ -333,7 +365,11 @@ for (( inst = 0; inst < NUM_INSTANCES; inst++ )); do
                   -p MemoryLow="$(sd_mem "$MEM_LOW")"
                   -p MemoryHigh="$(sd_mem "$MEM_HIGH")"
                   -p MemoryMax="$(sd_mem "$MEM_MAX")" )
-        [ -n "$MEM_NODES" ] && sd_args+=( -p AllowedMemoryNodes="$MEM_NODES" )
+        if [ -n "$MEM_NODES" ]; then
+            sd_args+=( -p AllowedMemoryNodes="$MEM_NODES" )
+        else
+            sd_args+=( -p AllowedMemoryNodes="${auto_nodes[$inst]}" )
+        fi
         systemd-run "${sd_args[@]}" \
             -- env OMP_NUM_THREADS="$omp" taskset --cpu-list "$act" \
                    "$KERNEL_BIN" -f "$GRAPH_PATH" -n "$TRIALS" \
