@@ -111,7 +111,13 @@ build_svtav1()
     clone "$lib" || { echo "ERROR: Failed to clone $lib"; exit 1; }
     cd "$lib" || exit
     mkdir -p _build && cd _build || exit
-    CC="clang" CXX="clang++" cmake .. -G"Unix Makefiles" -DCMAKE_INSTALL_PREFIX="${FFMPEG_BUILD}" -DCMAKE_BUILD_TYPE=Release
+    local -a svt_cmake_options=()
+    # AVX-512 is x86-only; disable it explicitly when compiler flag detection runs on other architectures.
+    if [ "$ARCH" != "x86_64" ]; then
+        svt_cmake_options+=("-DENABLE_AVX512=OFF")
+    fi
+    CC="clang" CXX="clang++" cmake .. -G"Unix Makefiles" -DCMAKE_INSTALL_PREFIX="${FFMPEG_BUILD}" \
+        -DCMAKE_BUILD_TYPE=Release "${svt_cmake_options[@]}"
     make -j "${NUM_BUILD_JOBS}" && make install -j "${NUM_BUILD_JOBS}"
     popd
 }
