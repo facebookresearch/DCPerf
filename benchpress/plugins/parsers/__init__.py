@@ -12,7 +12,6 @@ from .adsim import AdSimParser
 from .benchdnn import BenchdnnParser
 from .cachebench import CacheBenchParser
 from .cdn_bench import CDNBenchParser
-from .checkmark import CheckmarkParser
 from .chm import ChmParser
 from .clang import ClangParser
 from .cloudsuite_graph import CloudSuiteGraphParser
@@ -123,7 +122,6 @@ def register_parsers(factory):
     factory.register("loaded_latency", LoadedLatencyParser)
     factory.register("openssl_speed", OpensslSpeedParser)
     factory.register("ovs_ofperf", OvsOfperfParser)
-    factory.register("checkmark", CheckmarkParser)
     factory.register("nnpi_net4", NNPINet4Parser)
     factory.register("perftest", PerftestParser)
     factory.register("feedsim", FeedSimParser)
