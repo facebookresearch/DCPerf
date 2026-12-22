@@ -136,7 +136,10 @@ else
 fi
 pushd folly
 git checkout v2024.06.24.00
-git apply "${BENCHPRESS_ROOT}/packages/tao_bench/folly_zlib_uri.patch"
+# Restore the manifests before reapplying local fixes on install retries.
+git checkout HEAD -- build/fbcode_builder/manifests/{zlib,ninja}
+git apply "${BPKGS_TAO_BENCH_ROOT}/folly_zlib_uri.patch" \
+    "${BPKGS_TAO_BENCH_ROOT}/folly_ninja_bootstrap.patch"
 sed -i 's/FOLLY_ALWAYS_INLINE//g' "${TAO_BENCH_ROOT}/folly/folly/experimental/symbolizer/StackTrace.cpp"
 CMAKE_PREFIX_PATH="${TAO_BENCH_DEPS}" \
 PKG_CONFIG_PATH="${TAO_BENCH_DEPS}/lib/pkgconfig" \
