@@ -10,7 +10,7 @@ set -Eeuo pipefail
 declare -A REPOS=(
     ['aom']='https://aomedia.googlesource.com/aom'
     ['ffmpeg']='https://git.ffmpeg.org/ffmpeg.git'
-    ['SVT-AV1']='https://gitlab.com/AOMediaCodec/SVT-AV1.git'
+    ['SVT-AV1']='https://github.com/AOMediaCodec/SVT-AV1.git'
     ['vmaf']='https://github.com/Netflix/vmaf.git'
     ['aom-testing']='https://gitlab.com/AOMediaCodec/aom-testing.git'
     ['x264']='https://code.videolan.org/videolan/x264.git'
@@ -19,7 +19,7 @@ declare -A REPOS=(
 declare -A TAGS=(
     ['aom']='v3.8.2'
     ['ffmpeg']='n8.0'
-    ['SVT-AV1']='v4.0.1'
+    ['SVT-AV1']='v4.3.1'
     ['vmaf']='v3.0.0'
     ['aom-testing']='81b0dbfc2e357518c23071eb44860ed8637402c2'
     ['x264']='b35605ace3ddf7c1a5d67a2eb553f034aef41d55'
