@@ -471,7 +471,7 @@ FEEDER_EOF
     fi
     chmod +x "./${run_paral_cpu}"
 
-    export LD_LIBRARY_PATH="${FFMPEG_ROOT}/ffmpeg_build/lib64/"
+    export LD_LIBRARY_PATH="${FFMPEG_ROOT}/ffmpeg_build/lib:${FFMPEG_ROOT}/ffmpeg_build/lib64"
     ldconfig
 
     # Split the generated run script into downscaling and encoding phases.
