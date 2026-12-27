@@ -192,3 +192,19 @@ silo:
     - runtime:
         - runtime_sec
     - txn_breakdown
+
+graph500_omp_csr:
+  parser: graph500
+  install_script: ./packages/graph500/install_graph500.sh
+  cleanup_script: ./packages/graph500/cleanup_graph500.sh
+  install_markers:
+    - ./benchmarks/graph500/graph500_reference_bfs
+  path: ./packages/graph500/run.sh
+  tags:
+    scope:
+      - kernel
+    component:
+      - cpu
+  metrics:
+    - harmonic_mean_TEPS
+    - harmonic_stddev_TEPS
