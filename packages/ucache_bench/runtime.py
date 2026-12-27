@@ -417,6 +417,10 @@ def resolve_server(args: argparse.Namespace) -> dict[str, Any]:
 
 def write_instructions(args: argparse.Namespace, directory: pathlib.Path) -> None:
     hostname = socket.getfqdn()
+    root = pathlib.Path(os.environ.get("BENCHPRESS_ROOT", os.getcwd()))
+    entrypoint = (
+        "./benchpress" if (root / "benchpress").is_file() else "./benchpress_cli.py"
+    )
     instructions = [
         f"UCacheBench server: {hostname}:{args.port}",
         f"Run this command on EACH of {args.num_client_hosts} separate client hosts:",
@@ -430,8 +434,7 @@ def write_instructions(args: argparse.Namespace, directory: pathlib.Path) -> Non
         }
     )
     instructions.append(
-        "./benchpress_cli.py run ucache_bench_memory -r client -i "
-        + shlex.quote(inputs)
+        f"{entrypoint} run ucache_bench_memory -r client -i " + shlex.quote(inputs)
     )
     instructions.append(
         "Clients fetch the server configuration and launch their processes. "
