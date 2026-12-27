@@ -89,8 +89,19 @@ Available `extra_args` (also visible via `./benchmarks/gapbs/run-gapbs-multi.sh 
 
   - `--ccx`: bind instance *i* to auto-detected CCX[*i*] (sysfs L3 domain)
     instead of the explicit stride layout
-  - `--mem-nodes 0,1`: set `cpuset.mems` / `AllowedMemoryNodes` (e.g. DRAM+CXL)
+  - `--mem-nodes 0,1`: explicitly set `cpuset.mems` / `AllowedMemoryNodes`
+    (e.g. DRAM+CXL). When omitted in cgroup mode, each instance uses the NUMA
+    node of its active CPUs. The runner checks that every active CPU has one
+    NUMA node and that an instance's active CPUs stay within one node before
+    clearing prior logs or starting any scope. Taskset mode does not set memory
+    nodes.
   - `--no-cgroup`: disable systemd scopes and memory limits (taskset only)
+
+Automatic placement limits each instance to its local node's available memory.
+If the workload needs more capacity or access to tiered memory, pass an explicit
+node list such as `--mem-nodes 0,1`. The same explicit list applies to every
+instance, so it allows allocations on either node rather than guaranteeing
+memory local to each instance's CPUs.
 
 ### Examples
 
