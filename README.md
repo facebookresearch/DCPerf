@@ -38,19 +38,42 @@ hardware and software on future server platforms for these benchmarks,
 it would help improve performance and efficiency of real-world cloud workloads.
 
 For more information, see:
-* [Workload coverage](#workload-coverage) for summary of DCPerf's benchmark components
-* [Representativeness](#representativeness) for what levels and how
-well DCPerf can represent real-world datacenter applications
-* [Versioning](#versioning) for DCPerf's release and versioning policy
-* [Getting Started](#getting-started) for how to install and run DCPerf benchmarks
-* [DCPerf Mini](#dcperf-mini) for short versions of the benchmarks, for
-environments such as emulators and simulators
-* [Limitations and Future Work](#limitations-and-future-works) for what we plan
-to improve and add in the future
+
+- [**Workload Coverage**](#workload-coverage)
+  - [AI/ML Benchmarks](#aiml-benchmarks)
+  - [WDLBench](#wdlbench)
+  - [System Bench](#system-bench)
+  - [Memory Benchmarks](#memory-benchmarks)
+- [**Representativeness**](#representativeness)
+- [**Versioning**](#versioning)
+- [**Getting Started**](#getting-started)
+  - [System Requirements](#system-requirements)
+  - [Install Prerequisites](#install-prerequisites)
+    - [On CentOS Stream 9/10](#on-centos-stream-910)
+    - [On Ubuntu 22.04/24.04](#on-ubuntu-22042404)
+  - [Using Benchpress](#using-benchpress)
+  - [Sanity Check on the System](#sanity-check-on-the-system)
+    - [System Check command](#system-check-command)
+    - [Health check](#health-check)
+  - [Install and Run Benchmarks](#install-and-run-benchmarks)
+    - [Installation](#installation)
+    - [Uninstall](#uninstall)
+    - [Execution](#execution)
+    - [Getting results](#getting-results)
+  - [Getting DCPerf Score](#getting-dcperf-score)
+  - [DCPerf Mini](#dcperf-mini)
+  - [Monitoring system performance metrics](#monitoring-system-performance-metrics)
+  - [PerfPub](#perfpub)
+  - [Profiling](#profiling)
+  - [Tracing](#tracing)
+  - [Expected CPU Utilization](#expected-cpu-utilization)
+- [**Limitations and Future Works**](#limitations-and-future-works)
+- [**LICENSE**](#license)
+- [**Related Publication**](#related-publication)
 
 ## Workload Coverage
 
-As of 2024 Q4, DCPerf consists of multiple benchmarks and provides coverage for the
+DCPerf v2 consists of multiple benchmarks and provides coverage for the
 major production workloads listed as follows:
 
 <table>
@@ -76,10 +99,10 @@ major production workloads listed as follows:
    <td>Object Aggregation, Ranking/Inference </td>
   </tr>
   <tr>
-   <td><a href="packages/tao_bench/README.md">TaoBench</a></td>
-   <td>C++</td>
-   <td>Memcached, Memtier, Folly</td>
-   <td>Caching, Look-through Cache</td>
+   <td><a href="packages/ucache_bench/README.md">UCacheBench</a></td>
+   <td>C++, Python</td>
+   <td>CacheLib, mcrouter, Folly, FBThrift</td>
+   <td>Data Caching, Look-aside Cache</td>
   </tr>
   <tr>
    <td><a href="packages/spark_standalone/README.md">SparkBench</a></td>
@@ -102,22 +125,24 @@ major production workloads listed as follows:
    <td>Video Processing </td>
   </tr>
   <tr>
-   <td><a href="packages/gapbs/README.md">GAPBS</a> (multi-instance)</td>
-   <td>C++</td>
-   <td>GAP Benchmark Suite, OpenMP, systemd cgroups</td>
-   <td>Graph Analytics, Large / Tiered Memory (CXL) </td>
-  </tr>
-  <tr>
-   <td><a href="packages/halcyon/README.md">Halcyon</a></td>
+   <td><a href="packages/halcyon/README.md">Halcyon</a> (experimental)</td>
    <td>C++, Python</td>
    <td>io_uring, Folly, FBThrift, RocksDB</td>
    <td>Local and paired distributed storage</td>
   </tr>
 </table>
 
+In DCPerf v2, UCacheBench succeeds [TaoBench](packages/tao_bench/README.md)
+for benchmarking modern data caching services with a look-aside model and a
+modern software stack. TaoBench v1/v2 will continue to exist and be supported
+for measuring performance signals for kernel scheduling, system calls and NIC
+throughput.
+
 ### AI/ML Benchmarks
 
 DCPerf includes specialized benchmarks focusing on AI/ML workloads commonly found in datacenter deployments.
+These benchmarks are in the `ai` suite; use `./benchpress_cli.py -b ai ...`
+to access them, for example `./benchpress_cli.py -b ai list`.
 
 <table>
   <tr>
@@ -157,6 +182,12 @@ DCPerf includes specialized benchmarks focusing on AI/ML workloads commonly foun
    <td>Concurrent HashMap Operations, Model Feature Lookup</td>
   </tr>
   <tr>
+   <td><a href="packages/ai_wdl/type_conversion/README.md">Type Conversion</a> (AI_WDL) </td>
+   <td>C++</td>
+   <td>Google Benchmark, SIMD intrinsics</td>
+   <td>Conversion between float32, float16, bfloat16 and int8 for AI/ML workloads</td>
+  </tr>
+  <tr>
    <td><a href="packages/ai_wdl/pytorch_gemm_dispatch/README.md">PyTorch GEMM Dispatch</a> (AI_WDL) </td>
    <td>C++, Python</td>
    <td>PyTorch, cuBLAS, CUDA Driver API</td>
@@ -167,6 +198,8 @@ DCPerf includes specialized benchmarks focusing on AI/ML workloads commonly foun
 ### WDLBench
 
 Also, DCPerf includes micro-benchmarks focusing on hot and common functions/routines in the datacenter.
+WDLBench is in the `wdl` suite; use `./benchpress_cli.py -b wdl ...`
+to access it, for example `./benchpress_cli.py -b wdl list`.
 
 **Note:** WDLBench has different usages than other benchmarks. To use it, please first go
 through this README, and then go to WDLBench's
@@ -191,7 +224,9 @@ specific [README](packages/wdl_bench/README.md).
 
 ### System Bench
 DCPerf's system bench focuses on system performance metrics (kernel scheduler and syscalls).
-
+These micro-benchmarks are in the `system` suite; use
+`./benchpress_cli.py -b system ...` to access them, for example
+`./benchpress_cli.py -b system list`.
 
 <table>
   <tr>
@@ -218,9 +253,13 @@ DCPerf's system bench focuses on system performance metrics (kernel scheduler an
   </tr>
 </table>
 
-### Internal benchmarks
+### Memory Benchmarks
 
-DCPerf also includes Meta-internal benchmarks that are defined in `benchpress/config/benchmarks_internal.yml` / `jobs_internal.yml` and are not part of the public release. They share the same install / run / report interface as the public benchmarks.
+These benchmarks are designed to be memory intensive and measure the performance
+of tiered memory systems, such as systems with CXL memory. They are in the `mem`
+suite, defined in `benchpress/config/benchmarks_mem.yml` and `jobs_mem.yml`.
+Use `./benchpress_cli.py -b mem ...` to access them, for example
+`./benchpress_cli.py -b mem list`.
 
 <table>
   <tr>
@@ -244,6 +283,12 @@ DCPerf also includes Meta-internal benchmarks that are defined in `benchpress/co
    <td>C</td>
    <td>OpenMPI</td>
    <td>Data-intensive supercomputing benchmark; v3 reference BFS over a synthetic Kronecker graph, reported in TEPS. From <a href="https://github.com/graph500/graph500">graph500/graph500</a> (tag 3.0.1). Graph SCALE is user-configurable via <code>-i '{"scale":"&lt;N&gt;"}'</code>.</td>
+  </tr>
+  <tr>
+   <td><a href="packages/gapbs/README.md">GAPBS</a> (multi-instance)</td>
+   <td>C++</td>
+   <td>GAP Benchmark Suite, OpenMP, systemd cgroups</td>
+   <td>Graph Analytics, Large / Tiered Memory (CXL) </td>
   </tr>
 </table>
 
@@ -289,34 +334,12 @@ When making formal releases, DCPerf adopts [semantics versioning](https://semver
 ## Getting Started
 
 This section will guide you through how to setup DCPerf, run benchmarks, collect scores,
-monitor performance and identify whether a benchmark run is good. For quick navigation,
-please feel free to use the following Table of Contents:
-
-- [**Getting Started**](#getting-started)
-  - [System Requirements](#system-requirements)
-  - [Install Prerequisites](#install-prerequisites)
-    - [On CentOS 8](#on-centos-8)
-    - [On CentOS 9](#on-centos-9)
-    - [On Ubuntu 22.04](#on-ubuntu-22.04)
-- [**Using Benchpress**](#using-benchpress)
-- [**Sanity Check on the System**](#sanity-check-on-the-system)
-  - [System check command](#system-check-command)
-  - [Health check](#health-check)
-- [**Install and Run Benchmarks**](#install-and-run-benchmarks)
-  - [Installation](#installation)
-  - [Uninstall](#uninstall)
-  - [Execution](#execution)
-  - [Getting results](#getting-results)
-- [**Getting DCPerf Score**](#getting-dcperf-score)
-- [**DCPerf Mini**](#dcperf-mini)
-- [**Monitoring system performance metrics**](#monitoring-system-performance-metrics)
-- [**Profiling**](#profiling)
-- [**Expected CPU Utilization**](#expected-cpu-utilization)
+monitor performance and identify whether a benchmark run is good.
 
 ### System Requirements
 
 - CPU Architecture: x86_64 or aarch64
-- OS: CentOS Stream 8/9, Ubuntu 22.04
+- OS: CentOS Stream 9/10, Ubuntu 22.04/24.04
 - Running as the root user
 - Have access to the internet
 - Please set the open file limit (`ulimit -n`) to at least 1000000. For permanent change please
@@ -324,71 +347,40 @@ please feel free to use the following Table of Contents:
 
 ### Install Prerequisites
 
-#### On CentOS 8
-
-Install git, python (>= 3.7) and the following Python packages:
-
-- click
-- pyyaml
-- tabulate
-- pandas
-- packaging
-
-The commands are:
+We recommend using [scripts/install-deps.sh](scripts/install-deps.sh) to install
+prerequisites for your operating system:
 
 ```bash
-dnf install -y python38 python38-pip git
-alternatives --set python3 /usr/bin/python3.8
-pip-3.8 install click pyyaml tabulate pandas packaging
+bash scripts/install-deps.sh
 ```
 
-Enable EPEL and PowerTools repos:
+You can also install the prerequisites manually using the instructions below.
+CentOS Stream 8 is EOL and is no longer supported.
+
+#### On CentOS Stream 9/10
+
+Install git, Python packages and system tools using DNF, then install the
+remaining Python dependencies with pip:
 
 ```bash
-dnf install epel-release
-dnf install 'dnf-command(config-manager)'
-dnf config-manager --set-enabled PowerTools
+dnf install -y git python3-pyyaml python3-pip xz-devel wget numactl sysstat
+python3 -m pip install click tabulate pandas packaging
 ```
 
-After that, try running `./benchpress_cli.py` under the benchpress directory.
-
-**NOTE**: Since CentOS Stream 8 has reached EOL as of June 2024, some DCPerf's
-dependencies (such as folly) may start to drop its support. You may also
-encounter some troubles when trying to install packages via `dnf`. Therefore we
-recommend upgrading your OS to CentOS Stream 9. The newer version of folly may
-have begun to require newer versions of GCC compilers. If you still wish to
-run DCPerf on CentOS Stream 8, please install and enable GCC 11 with the
-following steps:
+Enable EPEL and CRB repositories:
 
 ```bash
-dnf install -y gcc-toolset-11
-scl enable gcc-toolset-11 bash
-```
-
-#### On CentOS 9
-
-Install git, click, pyyaml and tabulate using DNF, then install Pandas with pip:
-
-```bash
-dnf install -y git python3-click python3-pyyaml python3-tabulate python3-pip xz-devel wget numactl sysstat
-pip-3.9 install pandas packaging
-```
-
-Enable EPEL and PowerTools/CRB repos:
-```bash
-dnf install epel-release
-dnf install 'dnf-command(config-manager)'
+dnf install -y epel-release 'dnf-command(config-manager)'
 dnf config-manager --set-enabled crb
 ```
 
-#### On Ubuntu 22.04
+#### On Ubuntu 22.04/24.04
 
-Install git, pip, then install click, pyyaml, tabulate and pandas:
+Install git, the Python dependencies and system tools using APT:
 
 ```bash
 sudo apt update
-sudo apt install -y python3-pip git numactl sysstat
-sudo pip3 install click pyyaml tabulate pandas packaging
+sudo apt install -y git python3-pip python3-click python3-yaml python3-tabulate python3-pandas python3-packaging numactl sysstat
 ```
 
 ### Using Benchpress
@@ -515,19 +507,11 @@ To run Health Check, please see the instructions in its [README](packages/health
 
 ### Install and Run Benchmarks
 
-**NOTE**: Each DCPerf benchmark has its own instruction for configuration and execution.
-Please click on the links below to view the detailed instructions on setting up and
-running the benchmarks. What's discussed in this section is an overview of Benchpress's
+Each DCPerf benchmark has its own instruction for configuration and execution.
+Please go to the [Workload Coverage](#workload-coverage) section and click on the links
+to the benchmarks to view the detailed instructions on setting up and
+running them. What's discussed in this section is an overview of Benchpress's
 `install` and `run` commands.
-
-* [TaoBench](packages/tao_bench/README.md)
-* [FeedSim](packages/feedsim/README.md): use `feedsim_dlrm` for the recommended
-  workload with automatic NUMA-local instance sizing.
-* [Mediawiki](packages/mediawiki/README.md).
-* [DjangoWorkload](packages/django_workload//README.md).
-* [SparkBench](packages/spark_standalone/README.md).
-* [VideoTranscodeBench](packages/video_transcode_bench/README.md).
-* [Halcyon](packages/halcyon/README.md).
 
 For the short DCPerf Mini versions of these benchmarks, see
 [DCPerf Mini](#dcperf-mini).
@@ -685,6 +669,17 @@ any other services and tools that will read the PMU or use the `perf` tool. This
 also _necessary_ if you use Intel PerfSpect 3.x as the backend tool to collect topdown
 metrics on Intel platforms.
 
+### PerfPub
+
+[PerfPub](perfpub/README.md) summarizes benchmark results and relevant system
+performance metrics collected with the `perf` hook, including CPU utilization,
+memory usage, network traffic, CPU frequency and micro-architecture metrics.
+It writes a CSV summary for comparing runs. When `breakdown.csv` is available
+in the benchmark metrics artifact folder, PerfPub can automatically select the
+benchmark execution window.
+
+See the [PerfPub README](perfpub/README.md) for usage and metric filtering options.
+
 ### Profiling
 
 DCPerf supports recording function profiles using `perf record` during the steady
@@ -711,7 +706,13 @@ To add tracing to another benchmark, see the
 
 Below is a table of our expectation on CPU utilization of these benchmarks.
 They can be used as a reference to see if a benchmark has run successfully and
-sufficiently stressed the system.
+sufficiently stressed the system. CPU utilization can be lower on platforms
+with higher CPU core counts.
+
+When available, `breakdown.csv` in the `benchmark_metrics_<run_id>` artifact
+folder records precise timestamps for the benchmarking phase to evaluate.
+Use [PerfPub](perfpub/README.md) to summarize benchmark results and relevant
+performance metrics for that phase.
 
 <table>
   <tr>
@@ -725,19 +726,24 @@ sufficiently stressed the system.
    <td>70~80% overall, 15~20% user </td>
   </tr>
   <tr>
-   <td>FeedSim </td>
-   <td>Last 5 minutes </td>
-   <td>60~75% </td>
+   <td>UCacheBench </td>
+   <td>Last 240 seconds </td>
+   <td>60–65% for the production preset; &gt;80% for the extreme preset </td>
   </tr>
   <tr>
-   <td>DjangoWorkload </td>
+   <td>FeedSim </td>
+   <td>Last 5 minutes </td>
+   <td>80–100% </td>
+  </tr>
+  <tr>
+   <td>DjangoBench </td>
    <td>Entire benchmark </td>
-   <td>~95% </td>
+   <td>80–100% </td>
   </tr>
   <tr>
    <td>Mediawiki </td>
    <td>Last 10 minutes </td>
-   <td>90~100% </td>
+   <td>80–100% </td>
   </tr>
   <tr>
    <td>SparkBench </td>
@@ -771,3 +777,16 @@ sufficiently stressed the system.
 ## LICENSE
 
 This source code is licensed under the MIT license found in the LICENSE file in the root directory of this source tree.
+
+## Related Publication
+
+Please cite the following paper if you use DCPerf in your work:
+
+```bibtex
+@inproceedings {su-dcperf,
+author = {Su, Wei and Dhanotia, Abhishek and Torres, Carlos and Gandhi, Jayneel and Gholkar, Neha and Kanaujia, Shobhit and Naumov, Maxim and Subramanian, Kalyan and Andrei, Valentin and Yuan, Yifan and Tang, Chunqiang},
+title = {DCPerf: An open-source, battle-tested performance benchmark suite for datacenter workloads},
+booktitle = {Proceedings of the 48th IEEE/ACM International Symposium on Computer Architecture (ISCA'25)},
+year = {2025},
+}
+```

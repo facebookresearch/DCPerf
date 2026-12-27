@@ -26,7 +26,7 @@ The install script declares the dnf deps it needs (`openmpi`, `openmpi-devel`, `
 ## Install Graph500
 
 ```bash
-./benchpress_cli.py install graph500_omp_csr
+./benchpress_cli.py -b mem install graph500_omp_csr
 ```
 
 This (a) installs OpenMPI via `dnf`, (b) clones `graph500/graph500` at tag `3.0.1` through `fwdproxy`, (c) builds the v3 reference kernels with `-O3 -DGRAPH_GENERATOR_MPI -DREUSE_CSR_FOR_VALIDATION -fcommon`, and (d) places the binaries at:
@@ -37,7 +37,7 @@ This (a) installs OpenMPI via `dnf`, (b) clones `graph500/graph500` at tag `3.0.
 To uninstall:
 
 ```bash
-./benchpress_cli.py clean graph500_omp_csr
+./benchpress_cli.py -b mem clean graph500_omp_csr
 ```
 
 ## Run Graph500
@@ -47,7 +47,7 @@ There is a single job, `graph500_omp_csr`, which takes the graph **SCALE** (log�
 ### Default run (SCALE=20)
 
 ```bash
-./benchpress_cli.py run graph500_omp_csr
+./benchpress_cli.py -b mem run graph500_omp_csr
 ```
 
 ### Custom SCALE via the CLI
@@ -56,23 +56,23 @@ The job exposes SCALE as a benchpress `vars` parameter, so you can override it p
 
 ```bash
 # 2^25 ≈ 33M vertices, ~530M edges  (a few GB of RAM)
-./benchpress_cli.py run graph500_omp_csr -i '{"scale":"25"}'
+./benchpress_cli.py -b mem run graph500_omp_csr -i '{"scale":"25"}'
 
 # 2^30 ≈ 1B vertices, ~17B edges  (~64 GB of RAM)
-./benchpress_cli.py run graph500_omp_csr -i '{"scale":"30"}'
+./benchpress_cli.py -b mem run graph500_omp_csr -i '{"scale":"30"}'
 ```
 
 You can also pass the input from a file:
 
 ```bash
 echo '{"scale":"28"}' > scale.json
-./benchpress_cli.py run graph500_omp_csr -i scale.json
+./benchpress_cli.py -b mem run graph500_omp_csr -i scale.json
 ```
 
 To inspect the resolved parameters before running, use `info`:
 
 ```bash
-./benchpress_cli.py info graph500_omp_csr
+./benchpress_cli.py -b mem info graph500_omp_csr
 ```
 
 ### Picking a SCALE
@@ -100,7 +100,7 @@ As a rough rule of thumb, each `+1` in SCALE roughly doubles both runtime and me
 Example — force 8 ranks on a host with more cores available:
 
 ```bash
-NP=8 ./benchpress_cli.py run graph500_omp_csr -i '{"scale":"25"}'
+NP=8 ./benchpress_cli.py -b mem run graph500_omp_csr -i '{"scale":"25"}'
 ```
 
 ## Reporting and measurement
