@@ -176,7 +176,7 @@ def verify_install(job) -> bool:
     If the yaml file provided install markers, any marker being missing will
     lead to this function returning False. Assuming no markers are provided,
     this function checks installed.txt for a record of the install script
-    being run. The actual binary is allways checked for existence.
+    being run. The actual binary is always checked for existence.
 
     Arguments
         - job is a Benchpress Job. Class is defined in lib/job.py
@@ -333,7 +333,7 @@ def initialize_env_vars(
     toolchain: str,
 ) -> typing.Dict[str, str]:
     """
-    Populates the installer enviornment variables with Benchpress default vars.
+    Populates the installer environment variables with Benchpress default vars.
 
     Arguments
         - job is a Benchpress job. Contains information about the benchmark to run
@@ -343,7 +343,7 @@ def initialize_env_vars(
         - toolchain is a choice among the options specified in job.toolchains
 
     Returns
-        Dicitionary of environment variables
+        Dictionary of environment variables
     """
     bp_env = {}
     if env is not None:

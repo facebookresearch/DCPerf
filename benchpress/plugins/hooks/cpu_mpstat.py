@@ -26,7 +26,7 @@ class CpuMpstat(Hook):
     duration of the job.
 
     A background mpstat command is ran to collected cpu utilization at
-    the provided poll interval (seconds). The data is recored under
+    the provided poll interval (seconds). The data is recorded under
     the benchmark metrics directory for the job as provided by the mpstat command
     and options to configured it.
 
@@ -85,7 +85,7 @@ class CpuMpstat(Hook):
                     break
 
             if not exited_cleanly:
-                # Exahusted tries, force terimnate
+                # Exhausted tries, force terminate
                 # Send SIGTERM
                 self.background_process.terminate()
 

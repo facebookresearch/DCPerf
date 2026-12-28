@@ -117,7 +117,7 @@ def read_environ() -> Dict[str, str]:
             if os.path.exists(env_vars[k]):
                 print(f"Using default {k} at {env_vars[k]}")
             else:
-                print(f"Env var {k} not set & default path {env_vars[k]} not exist")
+                print(f"Env var {k} not set & default path {env_vars[k]} does not exist")
                 exit(1)
         else:
             print(f"Using env {k} at {env_vars[k]}")

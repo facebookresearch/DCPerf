@@ -183,7 +183,7 @@ if __name__ == "__main__":
         help="If -A/--affinity_policy is same-node, then restrict "
         "the IRQ binding to the logical cores of numa node "
         "specified. Default behavior can overflow the binding to "
-        "muliple numa nodes.",
+        "multiple numa nodes.",
     )
     parser.add_argument(
         "-L",

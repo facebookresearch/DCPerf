@@ -351,7 +351,7 @@ this benchmark to be roughly between 70% and 80%, of which the user utilization
 ranges between 15% and 30%.
 
 (The result above is only an example that shows the format of the result report.
-It is not a reference score of any paticular machine)
+It is not a reference score of any particular machine)
 
 On the server machine, benchpress will generate time-series QPS metrics CSV tables
 at `benchmark_metrics_<run_id>/server_N.csv` for each TaoBench server instance
@@ -381,7 +381,7 @@ validating its representativeness to the actual production workload.
 In addition to the parameters supported by `tao_bench_autoscale`, this job has
 the following **additional** parameters:
 
-  - `slow_threads_use_semaphore` - Whether to use sempahore, instead of
+  - `slow_threads_use_semaphore` - Whether to use semaphore, instead of
   `nanosleep()` to wait for the incoming requests in the slow threads. Set to 1
   to enable and 0 to disable. Default is 1. Using semaphore will greatly reduce
   the overhead from hardware timer IRQ and thus improving overall performance

@@ -103,7 +103,7 @@ def init_parser():
         default=1,
         help="explicitly bind TaoBench server instances to the memory node local to the CPU cores "
         + "on machines with multiple NUMA nodes in order to minimize cross-socket traffic. "
-        + "Please set this to 0 if you would like to test hetereogeneous memory systems such as CXL.",
+        + "Please set this to 0 if you would like to test heterogeneous memory systems such as CXL.",
     )
     parser.add_argument(
         "--clients-per-thread",

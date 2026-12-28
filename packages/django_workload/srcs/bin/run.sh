@@ -286,8 +286,8 @@ For role "server", "clientserver":
     --warmup-duration
                 run the workload for this duration before the measured iterations
                 (e.g. 60S; default disabled)
-    -L          when provided snapshot loading is enabled, meaning that the database is loaded from a snapshot stored in the specifed path (default disabled)
-    -t          when provided snapshot taking is enabled, meaning that the a snapshot of the generetaed database will be stored in the specifed path (default disabled)
+    -L          when provided snapshot loading is enabled, meaning that the database is loaded from a snapshot stored in the specified path (default disabled)
+    -t          when provided snapshot taking is enabled, meaning that a snapshot of the generated database will be stored in the specified path (default disabled)
     -S          skip the database setup and use the snapshot stored in the Cassandra data directory (default disabled)
 
 For role "client", "clientserver":
@@ -485,7 +485,7 @@ take_snapshot(){
 
 
   # The snapshot taken by the nodetool is scattered among several directories and has no option for storing in a user specified folder
-  # So, we need to collect all the folders of a snapshot that the nodetool creates and move it to a user specifed path or the default path
+  # So, we need to collect all the folders of a snapshot that the nodetool creates and move it to a user specified path or the default path
   # This way, the snapshot will be stored in one folder that can easily be moved and be reused
   # Copy snapshot files to a new directory
   for table_dir in "${CASSANDRA_DATA_PATH}/${KEY_SPACE_NAME}"/*/; do

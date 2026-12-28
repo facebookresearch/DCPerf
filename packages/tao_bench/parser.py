@@ -106,7 +106,7 @@ class TaoBenchParser:
             and "qps" not in metrics
         ):
             _parse_client_stats_table(pending_table_lines, metrics)
-        # calcualte server-side QPS
+        # calculate server-side QPS
         if metrics["role"] == "server":
             self.process_server_snapshots(metrics, server_snapshots)
             self.generate_server_csv(server_snapshots)

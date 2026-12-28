@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 class ShellHook(Hook):
     """ShellHook provides the ability to run arbitrary shell commands
     before/after a job
-    Options are a dictioanry of 'before' and 'after' lists with a string for
+    Options are a dictionary of 'before' and 'after' lists with a string for
     each command to run.
     Commands are not run in a shell, so 'cd's are converted to os.chdir
     A 'cd' can be executed and will change the working directory of the running

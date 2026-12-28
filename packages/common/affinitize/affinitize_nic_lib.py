@@ -79,7 +79,7 @@ def cpumask_to_int(pattern: str) -> int:
 def int_to_cpumask(mask: int) -> str:
     """
     @param int mask the mask of cpus as integer
-    @return string patern
+    @return string pattern
 
     helper function to create mask which is being used by sysfs for
     IRQ affinity, XPS, RPS and related features.
@@ -232,7 +232,7 @@ def filtered_line(line):
     @param string line from the /proc/interrupts output
     @return bool if specified line contains word from FILTERED_WORDS set
 
-    helper function which filters lines which coresponds to non-forwarding irqs
+    helper function which filters lines which correspond to non-forwarding irqs
     (irqs which are being fired for events not related to recv of the pckt)
     by keywords, specified in FILTERED_WORDS set
     """
@@ -249,7 +249,7 @@ def collect_netdev_irqs(netdev):
 
     helper function which returns irqs numbers which are being used by NIC for
     packet forwarding. by default it parse /proc/interrupts and looks for the
-    line, which coresponds to specified regex. only if this fails (the list
+    line, which corresponds to specified regex. only if this fails (the list
     of irqs after parsing is empty) it fall backs to msi related logic
     (reading which msi irqs is being used by nic and compare them w/ irqs from
     /proc/interrupts)
@@ -342,7 +342,7 @@ def configure_rps(netdev, policy, dry_run=False):
     @param bool dry_run flag which shows that no actual write is required
     @return None
 
-    helper function to confiure RPS
+    helper function to configure RPS
     """
     nodes = get_node_to_cpus_map()
     rx_queues, tx_queues = get_queues(netdev)
