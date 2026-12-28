@@ -268,7 +268,7 @@ def parse_override_job_args(override_job_args):
 
 
 def load_config(args) -> config.BenchpressConfig:
-    """Load BenchpressConfig from jobs and benchmarks conifg files.
+    """Load BenchpressConfig from jobs and benchmarks config files.
 
     If either `--jobs` or `--benchmarks` paths have been provided,
     override default configs to use those instead.

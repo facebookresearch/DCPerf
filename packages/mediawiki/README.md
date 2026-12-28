@@ -114,9 +114,9 @@ We provide the following optional parameters for `oss_performance_mediawiki_mlp`
   dead-lock and hang in some cases, especially when the CPU core count is large.
   - `lg_path`: Path to the load generator. By default it's `benchmarks/oss_performance_mediawiki/wrk/wrk`
   which is where `wrk` is installed by the installer script. Please change this if you
-  would like use Siege instead of wrk.
+  would like to use Siege instead of wrk.
   - `scale_out`: The number of HHVM instances to spawn. This can be used if you are not
-  satistfied with the benchmark's automatic scaling and want to specify how many HHVMs
+  satisfied with the benchmark's automatic scaling and want to specify how many HHVMs
   to start on your own.
   - `client_threads`: The number of threads that the load generator should spawn.
   Can be used for manually specifying how many wrk/siege client threads to launch if you

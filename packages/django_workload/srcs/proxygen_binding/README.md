@@ -882,7 +882,7 @@ the instructions in this section if something is broken and you would like to de
 ```shell
 # Under the DCPerf repo folder
 
-# Activate virtual envrionment
+# Activate virtual environment
 source benchmarks/django_workload/django-workload/django-workload/venv_cpython/bin/activate
 
 # Add library paths
@@ -1025,7 +1025,7 @@ python start_loadbalanced_server.py --haproxy-config haproxy_generated.cfg
 ## Conclusion
 
 This async server stack brings DjangoBench in line with Instagram's production architecture, delivering
-improved scalability and increased CPU front-end I-Cache presssure.
+improved scalability and increased CPU front-end I-Cache pressure.
 
 ## Troubleshooting Executions
 
@@ -1036,7 +1036,7 @@ improved scalability and increased CPU front-end I-Cache presssure.
 Test the Proxygen binding with a simple echo server:
 
 ```shell
-# Activate virtual envrionment
+# Activate virtual environment
 source benchmarks/django_workload/django-workload/django-workload/venv_cpython/bin/activate
 
 # Add library paths
@@ -1083,7 +1083,7 @@ curl -X POST -d "test data" http://127.0.0.1:8000/echo
 Test Django ASGI integration:
 
 ```shell
-# Activate virtual envrionment
+# Activate virtual environment
 source benchmarks/django_workload/django-workload/django-workload/venv_cpython/bin/activate
 
 # Add library paths

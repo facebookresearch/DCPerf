@@ -15,7 +15,7 @@ function show_help()
   echo "       -C          Number of connections per worker"
   echo "                   (default: 2)."
   echo "       -S          Request size, could be a list of comma "
-  echo "                   seperated values (each one share equal "
+  echo "                   separated values (each one share equal "
   echo "                   probability) (default: 128)."
   echo "       -q          Target quantile, pick from Avg, P1, P5,"
   echo "                   P10, P15, P20, P50, P80, P85, P90, P95,"
