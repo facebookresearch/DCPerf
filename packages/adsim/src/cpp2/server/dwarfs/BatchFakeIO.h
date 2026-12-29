@@ -80,7 +80,7 @@ class BatchFakeIO : public Kernel {
    * @param  $r_objs  Request objects
    * @return  A coroutine task that completes with the request's batch
    */
-  folly::coro::Task<std::string> fire(
+  folly::coro::movable_task<std::string> fire(
       std::shared_ptr<AdSimHandleObjs> /*unused*/,
       std::shared_ptr<AdSimRequestObjs> /*unused*/,
       std::shared_ptr<folly::Executor> /*unused*/) override {

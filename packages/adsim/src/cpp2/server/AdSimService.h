@@ -45,7 +45,7 @@ class AdSimHandler : virtual public AdSimSvIf, public fb303::BaseService {
       bool lazy_req_local_pool = false);
 
   // The main endpoint to invoke AdSim service
-  folly::coro::Task<std::unique_ptr<AdSimResponse>> co_sim(
+  folly::coro::movable_task<std::unique_ptr<AdSimResponse>> co_sim(
       std::unique_ptr<AdSimRequest> req) override;
 
   // fb303 stuff

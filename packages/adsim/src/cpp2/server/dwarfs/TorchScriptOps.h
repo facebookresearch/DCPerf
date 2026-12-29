@@ -89,7 +89,7 @@ class TorchScriptOps : public Kernel {
    * @param  $r_objs  Request objects
    * @return  A TorchScriptOps coroutine task
    */
-  folly::coro::Task<std::string> fire(
+  folly::coro::movable_task<std::string> fire(
       std::shared_ptr<AdSimHandleObjs> /*unused*/,
       std::shared_ptr<AdSimRequestObjs> /*unused*/,
       std::shared_ptr<folly::Executor> /*unused*/) override {

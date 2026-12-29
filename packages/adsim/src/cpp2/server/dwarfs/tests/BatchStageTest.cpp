@@ -44,7 +44,7 @@ class CountingKernel : public Kernel {
     return "";
   }
 
-  folly::coro::Task<std::string> fire(
+  folly::coro::movable_task<std::string> fire(
       std::shared_ptr<AdSimHandleObjs> /*unused*/,
       std::shared_ptr<AdSimRequestObjs> /*unused*/,
       std::shared_ptr<folly::Executor> /*unused*/) override {
@@ -68,7 +68,7 @@ class ObservingKernel : public Kernel {
     return "";
   }
 
-  folly::coro::Task<std::string> fire(
+  folly::coro::movable_task<std::string> fire(
       std::shared_ptr<AdSimHandleObjs> /*unused*/,
       std::shared_ptr<AdSimRequestObjs> /*unused*/,
       std::shared_ptr<folly::Executor> /*unused*/) override {
@@ -91,7 +91,7 @@ class ConcurrencyKernel : public Kernel {
     return "";
   }
 
-  folly::coro::Task<std::string> fire(
+  folly::coro::movable_task<std::string> fire(
       std::shared_ptr<AdSimHandleObjs> /*unused*/,
       std::shared_ptr<AdSimRequestObjs> /*unused*/,
       std::shared_ptr<folly::Executor> /*unused*/) override {
@@ -117,7 +117,7 @@ class ThrowingKernel : public Kernel {
     return "";
   }
 
-  folly::coro::Task<std::string> fire(
+  folly::coro::movable_task<std::string> fire(
       std::shared_ptr<AdSimHandleObjs> /*unused*/,
       std::shared_ptr<AdSimRequestObjs> /*unused*/,
       std::shared_ptr<folly::Executor> /*unused*/) override {
@@ -150,14 +150,14 @@ std::vector<std::shared_ptr<AdSimRequestObjs>> runRequests(
         std::make_shared<AdSimRequestObjs>(std::make_unique<AdSimRequest>()));
   }
   folly::CPUThreadPoolExecutor executor{static_cast<size_t>(nrequests)};
-  std::vector<folly::coro::TaskWithExecutor<void>> tasks;
+  std::vector<folly::coro::movable_task_with_executor<void>> tasks;
   tasks.reserve(requests.size());
   for (const auto& r_objs : requests) {
     tasks.push_back(
         folly::coro::co_withExecutor(
             &executor,
             [](auto kernels, auto h_objs, auto r_objs)
-                -> folly::coro::Task<void> {
+                -> folly::coro::movable_task<void> {
               for (auto* kernel : kernels) {
                 co_await kernel->fire(h_objs, r_objs, nullptr);
               }

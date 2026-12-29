@@ -154,7 +154,7 @@ class Rebatch : public Kernel {
       std::shared_ptr<AdSimHandleObjs> h_objs,
       std::shared_ptr<AdSimRequestObjs> r_objs = nullptr) override;
 
-  folly::coro::Task<std::string> fire(
+  folly::coro::movable_task<std::string> fire(
       std::shared_ptr<AdSimHandleObjs> h_objs,
       std::shared_ptr<AdSimRequestObjs> r_objs,
       std::shared_ptr<folly::Executor> pool) override;
@@ -233,7 +233,7 @@ class Rebatch : public Kernel {
   int rebatch_single_thread();
 
   // Multi-threaded rebatch operation
-  folly::coro::Task<int> rebatch_multi_thread(
+  folly::coro::movable_task<int> rebatch_multi_thread(
       std::shared_ptr<folly::Executor> pool);
 };
 

@@ -135,7 +135,7 @@ class ShapeBase : public Kernel {
    * @param  $r_objs  Request objects
    * @return  A Shape coroutine task
    */
-  folly::coro::Task<std::string> fire(
+  folly::coro::movable_task<std::string> fire(
       std::shared_ptr<AdSimHandleObjs> h_objs,
       std::shared_ptr<AdSimRequestObjs> r_objs,
       std::shared_ptr<folly::Executor> pool) override {
@@ -228,7 +228,7 @@ class Shape : public ShapeBase {
    * @param  $r_objs  Request objects
    * @return  A Shape coroutine task
    */
-  folly::coro::Task<std::string> fire(
+  folly::coro::movable_task<std::string> fire(
       std::shared_ptr<AdSimHandleObjs> h_objs,
       std::shared_ptr<AdSimRequestObjs> r_objs,
       std::shared_ptr<folly::Executor> pool) override {
@@ -312,7 +312,7 @@ class Client : public ShapeBase {
     return folly::coro::co_invoke(
                [addr = addresses_[i],
                 req,
-                evb]() -> folly::coro::Task<AdSimResponse> {
+                evb]() -> folly::coro::movable_task<AdSimResponse> {
                  // req is owned by fire(), where this joined
                  FizzStopTLSConnector connector;
                  auto async_sock = connector.connect(addr, evb);
@@ -349,7 +349,7 @@ class Client : public ShapeBase {
    * @param  $r_objs  Request objects
    * @return  A Client coroutine task
    */
-  folly::coro::Task<std::string> fire(
+  folly::coro::movable_task<std::string> fire(
       std::shared_ptr<AdSimHandleObjs> h_objs,
       std::shared_ptr<AdSimRequestObjs> r_objs,
       std::shared_ptr<folly::Executor> pool) override {
@@ -490,7 +490,7 @@ class ClientLite : public Client {
     auto client = workers_[i].getClient();
     auto evb = workers_[i].getEvb();
     return folly::coro::co_invoke(
-               [client, req]() -> folly::coro::Task<AdSimResponse> {
+               [client, req]() -> folly::coro::movable_task<AdSimResponse> {
                  // req is owned by fire(), where this joined
                  co_return co_await client->co_sim(std::move(*req));
                })

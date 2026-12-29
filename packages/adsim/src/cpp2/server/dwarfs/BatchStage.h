@@ -71,7 +71,7 @@ struct Batch {
 };
 
 /* Waits for a place among the batch's running requests, if it limits them. */
-inline folly::coro::Task<void> waitToRun(std::shared_ptr<Batch> batch) {
+inline folly::coro::movable_task<void> waitToRun(std::shared_ptr<Batch> batch) {
   if (batch->running) {
     co_await batch->running->co_wait();
   }
@@ -124,7 +124,7 @@ class Work {
     }
   }
 
-  folly::coro::Task<void> run(
+  folly::coro::movable_task<void> run(
       std::shared_ptr<AdSimHandleObjs> h_objs,
       std::shared_ptr<AdSimRequestObjs> r_objs,
       std::shared_ptr<folly::Executor> pool,
@@ -168,7 +168,7 @@ inline double nowUs() {
 /* Runs a batch's work, logging rather than propagating a failure so that the
  * batch is always released.
  */
-inline folly::coro::Task<void> runLogged(
+inline folly::coro::movable_task<void> runLogged(
     const Work& work,
     std::shared_ptr<AdSimHandleObjs> h_objs,
     std::shared_ptr<AdSimRequestObjs> r_objs,
@@ -254,7 +254,7 @@ class BatchQueue : public Kernel {
    * @return  A coroutine task that completes when the request's batch is
    *          released
    */
-  folly::coro::Task<std::string> fire(
+  folly::coro::movable_task<std::string> fire(
       std::shared_ptr<AdSimHandleObjs> h_objs,
       std::shared_ptr<AdSimRequestObjs> r_objs,
       std::shared_ptr<folly::Executor> /*unused*/) override {
@@ -347,7 +347,7 @@ class BatchQueue : public Kernel {
         .start();
   }
 
-  folly::coro::Task<void> runWork(
+  folly::coro::movable_task<void> runWork(
       std::shared_ptr<batch_stage::Batch> batch,
       std::shared_ptr<AdSimHandleObjs> h_objs,
       std::shared_ptr<AdSimRequestObjs> r_objs) {
@@ -410,7 +410,7 @@ class BatchMerge : public Kernel {
    * @param  $r_objs  Request objects holding the batch under key
    * @return  A coroutine task that completes when the batch's work is done
    */
-  folly::coro::Task<std::string> fire(
+  folly::coro::movable_task<std::string> fire(
       std::shared_ptr<AdSimHandleObjs> h_objs,
       std::shared_ptr<AdSimRequestObjs> r_objs,
       std::shared_ptr<folly::Executor> /*unused*/) override {
@@ -467,7 +467,7 @@ class BatchMerge : public Kernel {
   }
 
  private:
-  folly::coro::Task<void> runWork(
+  folly::coro::movable_task<void> runWork(
       std::shared_ptr<batch_stage::Batch> batch,
       std::shared_ptr<AdSimHandleObjs> h_objs,
       std::shared_ptr<AdSimRequestObjs> r_objs) {
@@ -524,7 +524,7 @@ class RequestWork : public Kernel {
    * @param  $pool    Executor passed to the work's kernels
    * @return  A coroutine task that completes when the work is done
    */
-  folly::coro::Task<std::string> fire(
+  folly::coro::movable_task<std::string> fire(
       std::shared_ptr<AdSimHandleObjs> h_objs,
       std::shared_ptr<AdSimRequestObjs> r_objs,
       std::shared_ptr<folly::Executor> pool) override {

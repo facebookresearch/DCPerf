@@ -469,7 +469,7 @@ int TensorDeser::deserialize_operation(
   return x;
 }
 
-folly::coro::Task<int> TensorDeser::concurrent_deserialize_operation(
+folly::coro::movable_task<int> TensorDeser::concurrent_deserialize_operation(
     std::shared_ptr<AdSimHandleObjs> h_objs,
     std::shared_ptr<folly::Executor> pool) {
   auto pregeneratedIOBufs =
@@ -528,7 +528,7 @@ folly::coro::Task<int> TensorDeser::concurrent_deserialize_operation(
   co_return final_result;
 }
 
-folly::coro::Task<std::string> TensorDeser::fire(
+folly::coro::movable_task<std::string> TensorDeser::fire(
     std::shared_ptr<AdSimHandleObjs> h_objs,
     std::shared_ptr<AdSimRequestObjs> /*r_objs*/,
     std::shared_ptr<folly::Executor> pool) {

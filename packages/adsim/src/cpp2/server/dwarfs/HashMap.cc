@@ -119,7 +119,7 @@ int HashMap::lookup_map(std::shared_ptr<AdSimHandleObjs> h_objs) {
  * @param  $req  Request string (content doesn't matter)
  * @return  A HashMap coroutine task
  */
-folly::coro::Task<std::string> HashMap::fire(
+folly::coro::movable_task<std::string> HashMap::fire(
     std::shared_ptr<AdSimHandleObjs> h_objs,
     std::shared_ptr<AdSimRequestObjs> r_objs,
     std::shared_ptr<folly::Executor> pool) {
