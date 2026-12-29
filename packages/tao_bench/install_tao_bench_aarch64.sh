@@ -141,7 +141,8 @@ fi
 pushd folly
 git checkout v2024.06.24.00
 git checkout -- .
-git apply "${BENCHPRESS_ROOT}/packages/tao_bench/folly_zlib_uri.patch"
+git apply "${BPKGS_TAO_BENCH_ROOT}/folly_zlib_uri.patch" \
+    "${BPKGS_TAO_BENCH_ROOT}/folly_ninja_bootstrap.patch"
 sed -i 's/FOLLY_ALWAYS_INLINE//g' "${TAO_BENCH_ROOT}/folly/folly/experimental/symbolizer/StackTrace.cpp"
 # Remove boost.log and boost.python from the build — they fail on aarch64 with GCC 14
 # (log: build failure; python: incompatible with NumPy 2.0) and neither is needed by folly
