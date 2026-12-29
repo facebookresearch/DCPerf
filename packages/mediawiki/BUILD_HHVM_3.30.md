@@ -25,6 +25,16 @@ git submodule update --init --recursive # (although this command fails, it is im
 
 **NOTE**: The above submodule update command fails because of some broken links - [See Issue](https://issues.guix.gnu.org/42162).
 
+For an AArch64 build, apply the [profiling-target retargeting patch](0009-hhvm-aarch64-profile-retargeting.diff)
+to the HHVM 3.30.12 source before compiling. From the root of the HHVM checkout,
+set `DCPERF_ROOT` to the absolute path of your DCPerf checkout, then run:
+
+```sh
+patch_file="$DCPERF_ROOT/packages/mediawiki/0009-hhvm-aarch64-profile-retargeting.diff"
+git apply --check "$patch_file" && git apply "$patch_file"
+```
+
+This step applies to source builds.
 
 1. Update the broken submodule links for cudf and dose with the respective links:
     1. https://gitlab.com/irill/cudf
