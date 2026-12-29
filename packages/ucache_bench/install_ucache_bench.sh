@@ -257,6 +257,19 @@ else:
     print("    WARN: Liburing.h gate not found verbatim (folly layout changed?)")
 FOLLY_LIBURING_PY
 fi
+
+# Patch folly: provide FOLLY_UNINITIALIZED for the pinned WDL tag.
+# The generated UcacheBench Carbon headers mark some locals FOLLY_UNINITIALIZED
+# (folly/CPortability.h). Folly only added that macro in v2026.12.28.00, and
+# there is no fbthrift tag that new yet, so the shared WDL tag can't move. An
+# empty definition is safe: the macro only matters under
+# -ftrivial-auto-var-init, which this build does not use. Remove once
+# WDL_VERSION_TAG is v2026.12.28.00 or later.
+FOLLY_CPORTABILITY_H="$DEPS_DIR/folly/folly/CPortability.h"
+if [ -f "$FOLLY_CPORTABILITY_H" ] && ! grep -q "FOLLY_UNINITIALIZED" "$FOLLY_CPORTABILITY_H"; then
+    echo "  Patching folly CPortability.h (add empty FOLLY_UNINITIALIZED)..."
+    printf '\n#ifndef FOLLY_UNINITIALIZED\n#define FOLLY_UNINITIALIZED\n#endif\n' >> "$FOLLY_CPORTABILITY_H"
+fi
 # 6. fizz (TLS 1.3 library)
 echo ""
 echo "[6/13] Downloading fizz..."

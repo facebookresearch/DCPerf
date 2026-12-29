@@ -17,6 +17,7 @@
 #include <exception>
 #include <memory>
 
+#include <folly/CPortability.h>
 #include <folly/io/async/AsyncSSLSocket.h>
 #include <mcrouter/lib/network/AsyncTlsToPlaintextSocket.h>
 #include <mcrouter/lib/network/RpcStatsContext.h>
@@ -67,7 +68,7 @@ folly::Try<apache::thrift::RpcResponseComplete<ucachebench::UcbDeleteReply>> sen
 #ifndef LIBMC_FBTRACE_DISABLE
   traceRequest(request, rpcOptions);
 #endif
-  auto reply = thriftClient->sync_complete_ucbDelete(
+  FOLLY_UNINITIALIZED auto reply = thriftClient->sync_complete_ucbDelete(
       std::move(rpcOptions), request);
   if (rpcStatsContext && reply.hasValue()) {
       auto& stats = reply->responseContext.rpcTransportStats;
@@ -115,7 +116,7 @@ folly::Try<apache::thrift::RpcResponseComplete<ucachebench::UcbGetReply>> sendSy
 #ifndef LIBMC_FBTRACE_DISABLE
   traceRequest(request, rpcOptions);
 #endif
-  auto reply = thriftClient->sync_complete_ucbGet(
+  FOLLY_UNINITIALIZED auto reply = thriftClient->sync_complete_ucbGet(
       std::move(rpcOptions), request);
   if (rpcStatsContext && reply.hasValue()) {
       auto& stats = reply->responseContext.rpcTransportStats;
@@ -163,7 +164,7 @@ folly::Try<apache::thrift::RpcResponseComplete<ucachebench::UcbSetReply>> sendSy
 #ifndef LIBMC_FBTRACE_DISABLE
   traceRequest(request, rpcOptions);
 #endif
-  auto reply = thriftClient->sync_complete_ucbSet(
+  FOLLY_UNINITIALIZED auto reply = thriftClient->sync_complete_ucbSet(
       std::move(rpcOptions), request);
   if (rpcStatsContext && reply.hasValue()) {
       auto& stats = reply->responseContext.rpcTransportStats;
@@ -211,7 +212,7 @@ folly::Try<apache::thrift::RpcResponseComplete<McVersionReply>> sendSyncHelper(
 #ifndef LIBMC_FBTRACE_DISABLE
   traceRequest(request, rpcOptions);
 #endif
-  auto reply = thriftClient->sync_complete_mcVersion(
+  FOLLY_UNINITIALIZED auto reply = thriftClient->sync_complete_mcVersion(
       std::move(rpcOptions), request);
   if (rpcStatsContext && reply.hasValue()) {
       auto& stats = reply->responseContext.rpcTransportStats;
