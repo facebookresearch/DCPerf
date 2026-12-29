@@ -436,7 +436,7 @@ int Rebatch::rebatch_single_thread() {
  * Distributes rebatch work across worker threads. Each thread processes
  * a portion of the tensors in the batch.
  */
-folly::coro::Task<int> Rebatch::rebatch_multi_thread(
+folly::coro::movable_task<int> Rebatch::rebatch_multi_thread(
     std::shared_ptr<folly::Executor> pool) {
   // Get a pregenerated batch for this operation (avoids on-the-fly generation)
   auto batch = getNextBatch();
@@ -524,7 +524,7 @@ folly::coro::Task<int> Rebatch::rebatch_multi_thread(
  * Performs single benchmark iteration with rebatch operations.
  * Selects single/multi-threaded execution based on configuration.
  */
-folly::coro::Task<std::string> Rebatch::fire(
+folly::coro::movable_task<std::string> Rebatch::fire(
     std::shared_ptr<AdSimHandleObjs> h_objs,
     std::shared_ptr<AdSimRequestObjs> r_objs,
     std::shared_ptr<folly::Executor> pool) {

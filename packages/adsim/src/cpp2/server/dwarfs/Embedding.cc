@@ -539,7 +539,7 @@ std::string Embedding::init(
 }
 
 // Execute benchmark fire operation with multi-threaded coroutine support
-folly::coro::Task<std::string> Embedding::fire(
+folly::coro::movable_task<std::string> Embedding::fire(
     std::shared_ptr<AdSimHandleObjs> /* h_objs */,
     std::shared_ptr<AdSimRequestObjs> /* r_objs */,
     std::shared_ptr<folly::Executor> pool) {

@@ -142,7 +142,7 @@ class SerializeBase : public Kernel {
         std::to_string(total_size),
         "B");
   }
-  folly::coro::Task<std::string> fire(
+  folly::coro::movable_task<std::string> fire(
       std::shared_ptr<AdSimHandleObjs>,
       std::shared_ptr<AdSimRequestObjs>,
       std::shared_ptr<folly::Executor>) override {
@@ -213,7 +213,7 @@ class Serialize : public SerializeBase {
       std::shared_ptr<AdSimRequestObjs> r_objs = nullptr) override {
     return "Serialize: " + SerializeBase::init(h_objs, r_objs);
   }
-  folly::coro::Task<std::string> fire(
+  folly::coro::movable_task<std::string> fire(
       std::shared_ptr<AdSimHandleObjs> h_objs,
       std::shared_ptr<AdSimRequestObjs> r_objs,
       std::shared_ptr<folly::Executor> pool) override {
@@ -268,7 +268,7 @@ class Deserialize : public SerializeBase {
     return folly::to<std::string>(
         "Deserialize: ", report, " ", input_str_, ".iobufq_vec");
   }
-  folly::coro::Task<std::string> fire(
+  folly::coro::movable_task<std::string> fire(
       std::shared_ptr<AdSimHandleObjs> h_objs,
       std::shared_ptr<AdSimRequestObjs> r_objs,
       std::shared_ptr<folly::Executor> pool) override {

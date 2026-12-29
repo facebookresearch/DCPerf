@@ -206,7 +206,7 @@ int ConcurrentHashMap::lookup_map(std::shared_ptr<AdSimHandleObjs> h_objs) {
  * Distributes requests_per_run_ lookups across worker threads. Each thread
  * processes contiguous chunk from reserved request range. XOR aggregation.
  */
-folly::coro::Task<int> ConcurrentHashMap::concurrent_lookup_map(
+folly::coro::movable_task<int> ConcurrentHashMap::concurrent_lookup_map(
     std::shared_ptr<AdSimHandleObjs> h_objs,
     std::shared_ptr<folly::Executor> pool) {
   auto m = h_objs->get_shared_ptr<concurrent_map<AdId, AdDataPtr>>(input_str_);
@@ -264,7 +264,7 @@ folly::coro::Task<int> ConcurrentHashMap::concurrent_lookup_map(
  * Performs single benchmark iteration with requests_per_run_ lookups.
  * Selects single/multi-threaded execution based on configuration.
  */
-folly::coro::Task<std::string> ConcurrentHashMap::fire(
+folly::coro::movable_task<std::string> ConcurrentHashMap::fire(
     std::shared_ptr<AdSimHandleObjs> h_objs,
     std::shared_ptr<AdSimRequestObjs> r_objs,
     std::shared_ptr<folly::Executor> pool) {

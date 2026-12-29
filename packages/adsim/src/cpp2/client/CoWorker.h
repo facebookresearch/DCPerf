@@ -117,7 +117,7 @@ class AdSimCoWorker
       return;
     }
   }
-  folly::coro::Task<AdSimResponse> co_sendRequestImpl(
+  folly::coro::movable_task<AdSimResponse> co_sendRequestImpl(
       std::unique_ptr<AdSimRequest> req) {
     co_return co_await client_->co_sim(*req.get());
   }

@@ -73,7 +73,7 @@ AdSimHandler::AdSimHandler(
  * @param  $req  A request string (content doesn't matter).
  * @return  A coroutine task
  */
-folly::coro::Task<std::unique_ptr<AdSimResponse>> AdSimHandler::co_sim(
+folly::coro::movable_task<std::unique_ptr<AdSimResponse>> AdSimHandler::co_sim(
     std::unique_ptr<AdSimRequest> req) {
   auto make_req_pool = [this]() {
     return std::make_shared<folly::CPUThreadPoolExecutor>(
@@ -92,7 +92,7 @@ folly::coro::Task<std::unique_ptr<AdSimResponse>> AdSimHandler::co_sim(
   for (const Stage& stage : *stages) {
     // Kernels in the same stage are executed by the corresponding threadpools
     // concurrantly
-    std::vector<folly::coro::TaskWithExecutor<std::string>> tasks;
+    std::vector<folly::coro::movable_task_with_executor<std::string>> tasks;
     for (int i = 0; i < stage.kernels.size(); ++i) {
       if (nullptr == stage.pools[i] && nullptr == req_pool) {
         req_pool = make_req_pool();

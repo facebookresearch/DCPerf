@@ -55,7 +55,7 @@ class Kernel {
     return "";
   }
 
-  virtual folly::coro::Task<std::string> fire(
+  virtual folly::coro::movable_task<std::string> fire(
       std::shared_ptr<AdSimHandleObjs>,
       std::shared_ptr<AdSimRequestObjs>,
       std::shared_ptr<folly::Executor>) = 0;

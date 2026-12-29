@@ -129,7 +129,7 @@ std::string Compress::init(
  * @param  $r_objs  Request objects
  * @return  A Compress coroutine task
  */
-folly::coro::Task<std::string> Compress::fire(
+folly::coro::movable_task<std::string> Compress::fire(
     std::shared_ptr<AdSimHandleObjs> h_objs,
     std::shared_ptr<AdSimRequestObjs> r_objs,
     std::shared_ptr<folly::Executor> pool) {
@@ -278,7 +278,7 @@ std::string Decompress::init(
  * @param  $req  Request string (content doesn't matter)
  * @return  A Decompress coroutine task
  */
-folly::coro::Task<std::string> Decompress::fire(
+folly::coro::movable_task<std::string> Decompress::fire(
     std::shared_ptr<AdSimHandleObjs> h_objs,
     std::shared_ptr<AdSimRequestObjs> r_objs,
     std::shared_ptr<folly::Executor> pool) {

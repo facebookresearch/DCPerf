@@ -54,7 +54,7 @@ class GEMM : public Kernel {
   std::string init(
       std::shared_ptr<AdSimHandleObjs> h_objs,
       std::shared_ptr<AdSimRequestObjs> r_objs = nullptr) override;
-  folly::coro::Task<std::string> fire(
+  folly::coro::movable_task<std::string> fire(
       std::shared_ptr<AdSimHandleObjs> h_objs,
       std::shared_ptr<AdSimRequestObjs> r_objs,
       std::shared_ptr<folly::Executor> pool) override {
@@ -64,7 +64,7 @@ class GEMM : public Kernel {
     if (0 == nthreads_) {
       performance_test(niters_, h_objs);
     } else {
-      std::vector<folly::coro::TaskWithExecutor<int>> tasks;
+      std::vector<folly::coro::movable_task_with_executor<int>> tasks;
       for (int i = 0; i < nthreads_; ++i) {
         tasks.push_back(
             co_withExecutor(pool.get(), co_performance_test(niters_, h_objs)));
@@ -98,7 +98,7 @@ class GEMM : public Kernel {
   void performance_test(
       const int niter,
       std::shared_ptr<AdSimHandleObjs> h_objs);
-  folly::coro::Task<int> co_performance_test(
+  folly::coro::movable_task<int> co_performance_test(
       const int niters,
       std::shared_ptr<AdSimHandleObjs> h_objs) {
     performance_test(niters, h_objs);

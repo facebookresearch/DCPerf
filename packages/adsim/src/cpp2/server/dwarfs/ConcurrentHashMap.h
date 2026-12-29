@@ -300,7 +300,7 @@ class ConcurrentHashMap : public Kernel {
       std::shared_ptr<AdSimHandleObjs> h_objs,
       std::shared_ptr<AdSimRequestObjs> r_objs = nullptr) override;
 
-  folly::coro::Task<std::string> fire(
+  folly::coro::movable_task<std::string> fire(
       std::shared_ptr<AdSimHandleObjs> h_objs,
       std::shared_ptr<AdSimRequestObjs> r_objs,
       std::shared_ptr<folly::Executor> pool) override;
@@ -342,7 +342,7 @@ class ConcurrentHashMap : public Kernel {
 
   void insert_map(AdSimHandleObjs* h_objs, size_t total_keys);
   int lookup_map(std::shared_ptr<AdSimHandleObjs> h_objs);
-  folly::coro::Task<int> concurrent_lookup_map(
+  folly::coro::movable_task<int> concurrent_lookup_map(
       std::shared_ptr<AdSimHandleObjs> h_objs,
       std::shared_ptr<folly::Executor> pool);
 
