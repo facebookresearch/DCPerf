@@ -29,11 +29,9 @@ class AdSimParser(Parser):
 
     def parse(self, stdout, stderr, returncode):
         """Parse AdSim metrics."""
-        # Parse the CSV
-        final_line = stdout[-1]
-        while len(stdout) > 0 and len(final_line.lstrip().rstrip()) == 0:
-            stdout.pop()
-            final_line = stdout[-1]
+        # Parse the last non-blank line of the CSV; with no output, the
+        # empty line below fails to parse and the run is marked unsuccessful
+        final_line = next((line for line in reversed(stdout) if line.strip()), "")
 
         metrics = {}
         try:
